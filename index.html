@@ -301,7 +301,7 @@ async function findSix(first){const pool={},put=(k,o)=>{const q=pool[k];if(!q||o
  const neu=pick(c=>c.moving&&c.age<=45&&c.p>=4,c=>c.heat+c.p*.15,3);
  const any=c=>c.heat+(c.tx>3?12:0)+c.p*.1;if(neu.length<3)neu.push(...pick(c=>c.moving,any,3-neu.length));if(fin.length<3)fin.push(...pick(c=>c.moving,any,3-fin.length));
  if(fin.length+neu.length<6){if(++thin<2)throw Error('quiet');while(fin.length+neu.length<6){const x=pick(()=>true,any,1);if(!x.length)throw Error('few');(fin.length<3?fin:neu).push(x[0])}}thin=0;
- fin.sort((a,b)=>a.p-b.p);return[fin[1],fin[0],fin[2],neu[0],neu[2],neu[1]].map((c,i)=>({mint:c.mint,key:c.key,n:tick6(c.sym),p:c.p,sol:c.sol,mc:c.mc,fresh:c.age<=45}))}
+ fin.sort((a,b)=>a.p-b.p);return[fin[1],fin[0],fin[2],neu[0],neu[2],neu[1]].map((c,i)=>({mint:c.mint,key:c.key,n:tick6(c.sym),p:c.p,sol:c.sol,mc:c.mc,fresh:c.age<=15}))}
 let thin=0;const cash=c=>usd&&c.mc?'$'+(c.mc*usd/1e3).toFixed(1)+'K cap':sol(c.sol,1)+' SOL';
 let end=0,lastRead=0,began=0,reading=false,next=null,finding=false,tries=0;
 async function lineUp(){if(finding||next)return;finding=true;while(mode==='live'&&!next){try{next=await findSix(phase==='load');tries=0}catch(e){tries++;if(tries>=3&&phase==='load'){finding=false;return practice(true)}await nap(tries*4000)}}finding=false}
