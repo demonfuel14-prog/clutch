@@ -1,0 +1,11 @@
+{
+  // Clutch: one shared round, everyone's picks, and the leaderboard. Runs on Cloudflare's free plan.
+  "name": "clutch",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "BEACH", "class_name": "Beach" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Beach"] }],
+  "vars": { "ORIGINS": "https://demonfuel14-prog.github.io" }
+}
