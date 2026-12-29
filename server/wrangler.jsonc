@@ -10,5 +10,6 @@
   "durable_objects": { "bindings": [{ "name": "BEACH", "class_name": "Beach" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Beach"] }],
   // CA is the Clutch coin's address, once it exists: the bot collects its creator fees
-  "vars": { "CA": "", "ORIGINS": "https://demonfuel14-prog.github.io,https://clutchrace.fun,https://www.clutchrace.fun" }
+  // FEED_FROM: payouts from rounds up to this number are left off the public list (tests before launch)
+  "vars": { "CA": "", "FEED_FROM": "0", "ORIGINS": "https://demonfuel14-prog.github.io,https://clutchrace.fun,https://www.clutchrace.fun" }
 }

@@ -35,6 +35,11 @@ export class Bank {
   /* what has come in and not been shared out yet. Below zero means fees ate into it, which is taken off the pot, then the jar */
   split(balance) { const jar = this.get('jar'), carry = this.get('carry'), inc = balance - RESERVE - this.owed() - jar - carry; if (inc >= 0) { const side = Math.floor(inc / 4); return { income: inc, pot: carry + inc - side, jar: jar + side } } const c = Math.max(0, carry + inc); return { income: inc, pot: c, jar: Math.max(0, jar + Math.min(0, carry + inc)) } }
   view() { if (!this.on) return null; const s = this.seen == null ? { pot: this.get('carry'), jar: this.get('jar') } : this.split(this.seen + (this.waiting || 0)); return { pot: +(s.pot / 1e9).toFixed(4), jar: +(s.jar / 1e9).toFixed(4) } }
+  /* what everyone can see: payments Solana has confirmed. FEED_FROM hides rounds up to that one, such as tests before launch */
+  feed() {
+    if (!this.on) return null; const from = Math.max(0, parseInt(this.env.FEED_FROM) || 0), o = this.q('SELECT s.jar jar, s.at at, r.name coin FROM settle s JOIN rounds r ON r.round=s.round WHERE s.mig=1 AND s.pot>0 AND s.jar>0 AND s.round>? ORDER BY s.round DESC LIMIT 1', from)[0], t = this.q("SELECT COUNT(*) n, COALESCE(SUM(lamports),0) s FROM wins WHERE state='paid' AND round>?", from)[0];
+    return { opened: o ? { sol: +(o.jar / 1e9).toFixed(4), coin: o.coin, at: o.at } : null, n: t.n, sol: +((t.s - t.n * FEE) / 1e9).toFixed(4), list: this.q("SELECT p.name name, w.lamports l, w.coin coin, w.sig sig, w.at at FROM wins w LEFT JOIN players p ON p.id=w.id WHERE w.state='paid' AND w.round>? ORDER BY w.at DESC LIMIT 8", from).map(w => ({ name: w.name || 'A winner', sol: +((w.l - FEE) / 1e9).toFixed(5), coin: w.coin, sig: w.sig, at: w.at })) };
+  }
   health() { const n = Object.fromEntries(this.q('SELECT state, COUNT(*) k FROM wins GROUP BY state').map(r => [r.state, r.k])); return { mode: this.mode, ...(this.view() || {}), wins: n, waiting: this.waiting || 0, trouble: this.err } }
 
   /* called inside the same write that ends the round */

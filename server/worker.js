@@ -78,7 +78,7 @@ export class Beach {
   }
   async wake(ms) { const at = await this.ctx.storage.getAlarm(); if (at == null || at > Date.now() + ms) await this.ctx.storage.setAlarm(Date.now() + ms) }
 
-  view() { const s = this.s; return { t: 'round', now: Date.now(), round: s.round, phase: s.phase, end: s.end, next: s.next, res: s.res, usd: this.usd, bank: this.bank.view(), on: this.socks().length, who: this.who(), c: s.c.map(({ mint, key, n, t, p0, sol, mc, fresh, done }) => ({ mint, key, n, p: t, p0, sol, mc, fresh, done: !!done })), top: this.top() } }
+  view() { const s = this.s; return { t: 'round', now: Date.now(), round: s.round, phase: s.phase, end: s.end, next: s.next, res: s.res, usd: this.usd, bank: this.bank.view(), feed: this.bank.feed(), on: this.socks().length, who: this.who(), c: s.c.map(({ mint, key, n, t, p0, sol, mc, fresh, done }) => ({ mint, key, n, p: t, p0, sol, mc, fresh, done: !!done })), top: this.top() } }
   who() { const o = [0, 0, 0, 0, 0, 0]; if (this.s.phase === 'load') return o; for (const r of this.rows('SELECT i, COUNT(*) k FROM picks WHERE round=? GROUP BY i', this.s.round)) o[r.i] = r.k; return o }
   top() { return this.rows('SELECT name, pts, won, n FROM players WHERE pts>0 ORDER BY pts DESC, n ASC LIMIT 10') }
   you(id) {
@@ -134,7 +134,7 @@ export class Beach {
   // the bank calls these when a round has been shared out, and when a payment has landed
   each(id, f) { for (const w of this.socks()) if (w.deserializeAttachment()?.id === id) f(w) }
   settled(round, ids) { for (const id of ids) this.each(id, w => this.tell(w, { t: 'you', settled: round, ...this.you(id) })) }
-  paid(id) { this.each(id, w => this.tell(w, { t: 'you', paid: true, ...this.you(id) })) }
+  paid(id) { this.each(id, w => this.tell(w, { t: 'you', paid: true, ...this.you(id) })); this.all({ t: 'feed', now: Date.now(), feed: this.bank.feed() }) }
   webSocketClose(w, code) { try { w.close(code === 1005 || code === 1006 ? 1000 : code) } catch { } }
   webSocketError() { }
 
