@@ -71,16 +71,17 @@ export class Beach {
   player(id) { if (this.rows('SELECT 1 FROM players WHERE id=?', id).length) return; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen) VALUES(?,?,?)', id, name, Date.now()) }
 
   async webSocketMessage(w, raw) {
-    if (typeof raw !== 'string' || raw.length > 1500) return w.close(1008, 'too big');
+    if (typeof raw !== 'string' || raw.length > 4200) return w.close(1008, 'too big');
     const a = w.deserializeAttachment() || {}, now = Date.now();
     // twenty messages in ten seconds is plenty for a person
     if (now - (a.t0 || 0) > 1e4) { a.t0 = now; a.k = 0 } if (++a.k > 20) return w.close(1008, 'slow down');
     let m; try { m = JSON.parse(raw) } catch { return } if (!m || typeof m !== 'object') return;
-    if (m.t === 'hi') { if (typeof m.id === 'string' && /^[\w-]{20,64}$/.test(m.id)) { a.id = await hex('player' + m.id); w.serializeAttachment(a); this.tell(w, { t: 'you', ...this.you(a.id) }) } return }
+    if (m.t === 'hi' && this.s.phase === 'load') this.askAt = 0;
+    if (m.t === 'hi') { if (typeof m.id === 'string' && /^[\w-]{20,64}$/.test(m.id)) { a.id = await hex('player' + m.id); w.serializeAttachment(a); this.tell(w, { t: 'you', ...this.you(a.id) }); if (this.s.phase === 'load') this.ask() } return }
     w.serializeAttachment(a); if (!a.id) return;
     if (m.t === 'pick') this.pick(w, a, m.i, m.round);
     else if (m.t === 'name') this.name(w, a, m.name);
-    else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 24)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 160) this.seen.delete(this.seen.keys().next().value) }
+    else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 80)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 240) this.seen.delete(this.seen.keys().next().value); if (this.s.phase === 'load' && !this.next) { this.findAt = 0; await this.wake(20) } }
   }
   // browsers can see the busy lists that turn this server away, so a few of them are asked what is trading.
   // It is only a tip: every coin is looked up here before it can race, and ranked on numbers from here
@@ -181,7 +182,7 @@ export class Beach {
   async six(first, bench) {
     const old = Date.now() - 240e3; for (const [k, t] of this.seen) if (t < old) this.seen.delete(k);
     try { const r = await fetch(JUP + 'pools/gems', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ recent: { timeframe: '5m' }, aboutToGraduate: { timeframe: '5m' } }), signal: AbortSignal.timeout(8000) }); if (!r.ok) { r.body?.cancel(); throw Error('jupiter lists ' + r.status) } for (const g of Object.values(await r.json())) for (const p of g.pools || []) if (p.bondingCurve > 15 && p.bondingCurve < 90 && MINT.test(p.baseAsset?.id)) this.seen.set(p.baseAsset.id, Date.now()); delete this.err.lists } catch (e) { this.err.lists = String(e?.message || e).slice(0, 120) }
-    const ids = [...this.seen.keys()].slice(-160); if (ids.length < 6) throw Error('waiting for tips, have ' + ids.length);
+    const ids = [...this.seen.keys()].slice(-240); if (ids.length < 6) throw Error('waiting for tips, have ' + ids.length);
     const A = await this.curves(ids); let L = ids.filter(k => { const q = A[k]; return q && !q.done && q.ok && q.p >= 2 && q.p <= TOP && tick6(q.sym).length > 1 && !BAD.test(q.sym + ' ' + q.name) }); this.err.pool = ids.length + ' tips, ' + L.length + ' fit'; if (!L.length) throw Error('none fit'); const t0 = Date.now(); await nap(first ? 5000 : 11000); const B = await this.curves(L), now = Date.now(), span = (now - t0) / 1e3;
     L = L.map(k => { const q = B[k], a = A[k]; if (!q || q.done || q.p > TOP || q.p < 2) return null; const c = { ...q, key: k, mint: k, age: (now - q.at) / 6e4, d: (q.sol - a.sol) * 10 / span }; c.moving = Math.abs(c.d) >= BAR.sol || (c.tx >= BAR.tx && c.vol >= BAR.vol && c.ch > -40); c.heat = cl(c.d, -3, 8) * 7 + Math.min(Math.abs(c.d), 6) * 4 + Math.min(c.vol / 150, 40) + Math.min(c.tx / 12, 20) + cl(c.ch, -40, 60) * .25; return c }).filter(Boolean);
     const used = new Set(), pick = (F, n) => { const o = [], want = c => c.heat - Math.abs(c.p - 56) * .8; for (const c of L.filter(F).sort((a, b) => want(b) - want(a))) { const t = tick6(c.sym); if (used.has(t) || used.has(c.key)) continue; used.add(t); used.add(c.key); o.push(c); if (o.length === n) break } return o };

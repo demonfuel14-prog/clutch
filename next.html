@@ -297,7 +297,7 @@ function heard(m){if(m.now)skew=m.now-Date.now();if(m.top){topTen=m.top}if(m.on!
  else if(m.t==='swap'&&C[m.i]){C[m.i].dig=m.c;news=`${m.was} died. ${m.c.n} is in`;newsT=7;dock(true)}
  else if(m.t==='over'){if(!['pick','run'].includes(phase))return;fin={...m.res,you:m.you,at:Date.now(),wait:Math.max(6,(m.next-m.now)/1e3)};count(m.who);m.p.forEach((p,i)=>{if(C[i]&&!C[i].dig)C[i].t=p});if(fin.dud){const w=fin.wait;fin=null;phase='over';wait=w;result={dud:true};pick=null;dock(true)}else if(fin.mig){const c=C[fin.i];c.done=Date.now();c.t=100}}
  board();words()}
-let tipping=false;async function tip(){if(tipping||document.hidden)return;tipping=true;try{const L=await findSix(true,true);if(L.length)send({t:'seen',m:L.slice(0,24).map(c=>c.mint)})}catch{}tipping=false}
+let tipping=false;async function tip(){if(tipping||document.hidden)return;tipping=true;try{const L=await findSix(true,'raw');if(L.length)send({t:'seen',m:L})}catch{}tipping=false}
 const count=w=>{if(w)w.forEach((n,i)=>{if(C[i])C[i].who=n})};
 function you(m){mine_=m;Object.assign(me,{pts:m.pts,n:m.n,won:m.won,streak:m.streak,best:m.best});if(['pick','run'].includes(phase)){pick=m.pick;pickP=m.pickP}dock(true)}
 function hatchRound(m,done){fin=hold=null;if(phase==='over'){if(scene)scene.wipe(70);pops.forEach(q=>q.e.remove());pops=[]}phase=m.phase==='run'?'run':'pick';result=null;pick=null;pickP=0;round=m.round;end=m.end-skew;left=(end-Date.now())/1e3;began=lastRead=Date.now();hatch(false,m.c);count(m.who);tags();
@@ -334,7 +334,7 @@ async function findSix(first,bench){const pool={},put=(k,o)=>{const q=pool[k];if
  const ds=async q=>{for(const p of(await get(DS+encodeURIComponent(q))).pairs||[]){if(p.dexId!=='pumpfun'||p.quoteToken?.symbol!=='SOL')continue;const n=+p.priceUsd/+p.priceNative;if(n>5&&n<5000)usd=n;const t=p.txns?.m5||{};put(p.pairAddress,{key:p.pairAddress,mint:p.baseToken.address,sym:p.baseToken.symbol,name:p.baseToken.name,at:p.pairCreatedAt||0,tx:(t.buys||0)+(t.sells||0),vol:p.volume?.m5||0,ch:p.priceChange?.m5||0})}};
  const got=await Promise.allSettled([...LOOKS.concat(hot()).map(ds),...['dexes/pump-fun/pools?page=1','dexes/pump-fun/pools?page=2','dexes/pump-fun/pools?page=3','dexes/pump-fun/pools?page=4','new_pools?page=1'].map(gt)]);if(got.every(g=>g.status==='rejected')&&!born.length)throw got[0].reason;
  for(const b of born)if(!pool[b.key]&&Date.now()-b.at<12*6e4)put(b.key,{...b,tx:0,vol:0,ch:0});
- let L=Object.values(pool).filter(c=>tick6(c.sym).length>1&&!BAD.test(c.sym+' '+(c.name||'')));L.sort((a,b)=>b.tx-a.tx||b.at-a.at);L=L.slice(0,220);
+ let L=Object.values(pool).filter(c=>tick6(c.sym).length>1&&!BAD.test(c.sym+' '+(c.name||'')));L.sort((a,b)=>b.tx-a.tx||b.at-a.at);if(bench==='raw')return L.slice(0,80).map(c=>c.mint);L=L.slice(0,220);
  const A=await curves(L.map(c=>c.key));L=L.filter(c=>{const s=A[c.key];return s&&!s.done&&s.ok&&s.p>=2&&s.p<=TOP});const t0=Date.now();await nap(first?5000:11000);const B=await curves(L.map(c=>c.key)),now=Date.now(),span=(now-t0)/1e3;
  L=L.filter(c=>{const s=B[c.key],a=A[c.key];if(!s||s.done||s.p>TOP||s.p<2)return false;Object.assign(c,{p:s.p,sol:s.sol,mc:s.mc,age:(now-c.at)/6e4,d:(s.sol-a.sol)*10/span});
   c.moving=Math.abs(c.d)>=BAR.sol||(c.tx>=BAR.tx&&c.vol>=BAR.vol&&c.ch>-40);c.heat=cl(c.d,-3,8)*7+Math.min(Math.abs(c.d),6)*4+Math.min(c.vol/150,40)+Math.min(c.tx/12,20)+cl(c.ch,-40,60)*.25;return true});
