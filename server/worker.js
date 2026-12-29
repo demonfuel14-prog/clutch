@@ -35,6 +35,20 @@ const pw = (b, e) => { let r = 1n; b %= Q; while (e) { if (e & 1n) r = r * b % Q
 const onCurve = h => { let y = 0n; for (let i = 31; i >= 0; i--) y = y * 256n + BigInt(i === 31 ? h[i] & 127 : h[i]); if (y >= Q) return false; const y2 = y * y % Q, x2 = (y2 - 1n + Q) * pw(D * y2 + 1n, Q - 2n) % Q; return x2 === 0n || pw(x2, (Q - 1n) / 2n) === 1n };
 export const curveOf = async mint => { const seed = new TextEncoder().encode('bonding-curve'), tail = new TextEncoder().encode('ProgramDerivedAddress'), m = un58(mint), p = un58(PUMP); for (let bump = 255; bump > 0; bump--) { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...seed, ...m, bump, ...p, ...tail]))); if (!onCurve(h)) return to58(h) } };
 
+/* the pot wallet. The key only ever lives in the POT_KEY secret; the one thing that leaves this function is the wallet's public address */
+const PK8 = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+const bytes58 = (s, len) => { let n = 0n; for (const c of s) { const i = A58.indexOf(c); if (i < 0) throw 0; n = n * 58n + BigInt(i) } const o = new Uint8Array(len); for (let i = len - 1; i >= 0; i--) { o[i] = Number(n & 255n); n >>= 8n } if (n) throw 0; return o };
+export const potWallet = async text => {
+  try {
+    const t = String(text || '').trim().replace(/^["']|["']$/g, ''); if (!t) return { ok: false, why: 'empty' };
+    const raw = t[0] === '[' ? Uint8Array.from(JSON.parse(t)) : t.length > 60 ? bytes58(t, 64) : bytes58(t, 32); if (raw.length !== 64) return { ok: false, why: raw.length === 32 ? 'this is an address or a short key, not a full private key' : 'wrong length' };
+    const key = await crypto.subtle.importKey('pkcs8', new Uint8Array([...PK8, ...raw.slice(0, 32)]), { name: 'Ed25519' }, false, ['sign']), pub = await crypto.subtle.importKey('raw', raw.slice(32), { name: 'Ed25519' }, false, ['verify']), m = new TextEncoder().encode('clutch');
+    // sign something and check it: only true if the two halves belong together
+    if (!await crypto.subtle.verify('Ed25519', pub, await crypto.subtle.sign('Ed25519', key, m), m)) return { ok: false, why: 'the key does not match itself' };
+    return { ok: true, address: to58(raw.slice(32)), key };
+  } catch { return { ok: false, why: 'not a Solana private key' } }
+};
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url), from = req.headers.get('Origin') || '', ok = (env.ORIGINS || '').split(',').includes(from);
@@ -72,7 +86,7 @@ export class Beach {
   all(m) { const t = JSON.stringify(m); for (const w of this.socks()) try { w.send(t) } catch { } }
 
   async fetch(req) {
-    if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, held: this.held, trouble: this.err });
+    if (new URL(req.url).pathname === '/health') { const pot = this.env.POT_KEY ? await potWallet(this.env.POT_KEY) : null; return Response.json({ pot: pot && (pot.ok ? pot.address.slice(0, 4) + '…' + pot.address.slice(-4) : pot.why), round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, held: this.held, trouble: this.err }); }
     const net = decodeURIComponent(req.headers.get('x-net') || ''), rented = RENTED.test(net) ? 1 : 0, ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16), nt = rented ? (await hex(this.salt + 'net' + (req.headers.get('x-asn') || net))).slice(0, 16) : null;
     const ua = String(req.headers.get('User-Agent') || '').slice(0, 300);
     if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
