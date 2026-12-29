@@ -2,7 +2,16 @@
    It decides which coins race, follows how far along they are, locks picks, scores them and keeps the leaderboard.
    Browsers only ever send "I pick number 3" or "call me this": every number that counts is worked out here. */
 
-const FULL = 600e3, LOCK = 300e3, REST = 16e3, TICK = 4e3, PER_IP = 4, SOCKETS_PER_IP = 25;
+const FULL = 600e3, LOCK = 300e3, REST = 16e3, TICK = 4e3, SOCKETS_PER_IP = 25;
+/* ---------- one person, one turtle. Nothing here can prove who somebody is, so each rule just makes faking slower and dearer ---------- */
+const PER_HOME = 3,        // players who can pick in one round from one internet connection
+  NEW_PER_HOME = 6,        // brand new players one connection can make in a day
+  FRESH = 3600e3,          // a player counts as brand new for its first hour
+  CROWD = 5,               // this many brand new players on the same turtle looks organised
+  CLAIM_DAYS = 2;
+// rented servers and VPNs. Plenty of real people use a VPN, so they can play, but one provider only gets so many turtles
+// a round and its winners are held for a look. Apple's private relay (Cloudflare, Akamai, Fastly) is left out: that is ordinary iPhones
+const PER_RENTED = 12, RENTED = /amazon|\baws\b|google cloud|microsoft|\bazure|digital ?ocean|linode|vultr|choopa|constant company|\bovh|hetzner|contabo|leaseweb|\bm247|datacamp|cdn77|scaleway|oracle|alibaba|tencent|hostinger|\bionos|hosting|\bvpn|\bproxy|data ?cent(er|re)|\bcolocation|quadranet|psychz|zenlayer|hostroyale|packethub|tzulo|clouvider|ipxo/i;
 const SWAP = { still: 75e3, least: 45e3, fell: .55, floor: 25 }, LOW = 30, TOP = 72, BAR = { tx: 20, vol: 500, sol: .15 };
 // Solana's free readers turn Cloudflare away, so progress comes from Jupiter (two addresses), backed up by what a few
 // visitors' browsers read from Solana themselves. With a secret named HELIUS_KEY it reads the chain directly, and nobody's browser is asked
@@ -33,7 +42,7 @@ export default {
     if (u.pathname === '/ws') {
       if (req.headers.get('Upgrade') !== 'websocket') return new Response('This is a live connection.', { status: 426 });
       if (!ok) return new Response('Not from here.', { status: 403 });
-      return beach.fetch(req);
+      const h = new Headers(req.headers); h.set('x-net', encodeURIComponent(req.cf?.asOrganization || '').slice(0, 200)); h.set('x-asn', String(req.cf?.asn || '')); return beach.fetch(new Request(req, { headers: h }));
     }
     if (u.pathname === '/health') { const r = await beach.fetch(req); return new Response(r.body, { headers: { 'content-type': 'application/json', ...(ok ? { 'access-control-allow-origin': from } : {}) } }) }
     return new Response('Clutch is running. The game is at https://demonfuel14-prog.github.io/clutch/', { status: u.pathname === '/' ? 200 : 404 });
@@ -49,6 +58,9 @@ export class Beach {
       q.exec('CREATE INDEX IF NOT EXISTS by_pts ON players(pts DESC)');
       q.exec('CREATE TABLE IF NOT EXISTS picks(round INTEGER, id TEXT, i INTEGER, p REAL, ip TEXT, won INTEGER, pts INTEGER, PRIMARY KEY(round, id))');
       q.exec('CREATE TABLE IF NOT EXISTS rounds(round INTEGER PRIMARY KEY, mint TEXT, name TEXT, mig INTEGER, at INTEGER)');
+      for (const [t, c] of [['players', 'born INTEGER'], ['players', 'home TEXT'], ['players', 'dev TEXT'], ['picks', 'dev TEXT'], ['picks', 'flag TEXT'], ['picks', 'net TEXT']]) try { q.exec('ALTER TABLE ' + t + ' ADD COLUMN ' + c) } catch { }
+      q.exec('CREATE INDEX IF NOT EXISTS by_home ON players(home, born)'); q.exec('CREATE INDEX IF NOT EXISTS by_dev ON players(dev)');
+      q.exec('CREATE TABLE IF NOT EXISTS claims(round INTEGER, id TEXT, address TEXT, at INTEGER, state TEXT, PRIMARY KEY(round, id), UNIQUE(round, address))');
       this.s = await ctx.storage.get('s') || { round: 0, phase: 'load', end: 0, next: 0, c: [], res: null };
       this.salt = await ctx.storage.get('salt'); if (!this.salt) { this.salt = crypto.randomUUID(); await ctx.storage.put('salt', this.salt) }
     });
@@ -60,12 +72,13 @@ export class Beach {
   all(m) { const t = JSON.stringify(m); for (const w of this.socks()) try { w.send(t) } catch { } }
 
   async fetch(req) {
-    if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, trouble: this.err });
-    const ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16);
+    if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, held: this.held, trouble: this.err });
+    const net = decodeURIComponent(req.headers.get('x-net') || ''), rented = RENTED.test(net) ? 1 : 0, ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16), nt = rented ? (await hex(this.salt + 'net' + (req.headers.get('x-asn') || net))).slice(0, 16) : null;
+    const ua = String(req.headers.get('User-Agent') || '').slice(0, 300);
     if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
     // the beach was empty for a while: start clean instead of showing an old result
     if (this.s.phase === 'over' && Date.now() > this.s.next + 20e3) { this.s.phase = 'load'; this.s.c = []; this.s.res = null; this.findAt = 0; await this.save() }
-    const pair = new WebSocketPair(), mine = pair[1]; this.ctx.acceptWebSocket(mine); mine.serializeAttachment({ ip });
+    const pair = new WebSocketPair(), mine = pair[1]; this.ctx.acceptWebSocket(mine); mine.serializeAttachment({ ip, nt, ua: (await hex(ua)).slice(0, 12), same: /iPhone|iPad/.test(ua) ? 2 : 1 });
     this.tell(mine, this.view()); await this.wake(50);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -79,7 +92,8 @@ export class Beach {
     r.rank = r.pts ? this.rows('SELECT COUNT(*) k FROM players WHERE pts>?', r.pts)[0].k + 1 : 0;
     const k = this.rows('SELECT i, p FROM picks WHERE round=? AND id=?', this.s.round, id)[0]; r.pick = k ? k.i : null; r.pickP = k ? k.p : 0; return r;
   }
-  player(id) { if (this.rows('SELECT 1 FROM players WHERE id=?', id).length) return; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen) VALUES(?,?,?)', id, name, Date.now()) }
+  // returns why not, when this player can't be made
+  player(a) { const id = a.id, now = Date.now(); if (this.rows('SELECT 1 FROM players WHERE id=?', id).length) return; if (this.rows('SELECT COUNT(*) k FROM players WHERE home=? AND born>?', a.ip, now - 864e5)[0].k >= NEW_PER_HOME) return 'Too many new players from this connection today'; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen,born,home,dev) VALUES(?,?,?,?,?,?)', id, name, now, now, a.ip, a.dev) }
 
   async webSocketMessage(w, raw) {
     if (typeof raw !== 'string' || raw.length > 4200) return w.close(1008, 'too big');
@@ -88,11 +102,14 @@ export class Beach {
     if (now - (a.t0 || 0) > 1e4) { a.t0 = now; a.k = 0 } if (++a.k > 20) return w.close(1008, 'slow down');
     let m; try { m = JSON.parse(raw) } catch { return } if (!m || typeof m !== 'object') return;
     if (m.t === 'hi' && this.s.phase === 'load') this.askAt = 0;
-    if (m.t === 'hi') { if (typeof m.id === 'string' && /^[\w-]{20,64}$/.test(m.id)) { a.id = await hex('player' + m.id); w.serializeAttachment(a); this.tell(w, { t: 'you', ...this.you(a.id) }); if (this.s.phase === 'load') this.ask() } return }
+    if (m.t === 'hi') { if (typeof m.id === 'string' && /^[\w-]{20,64}$/.test(m.id)) { a.id = await hex('player' + m.id);
+      // the same browser on the same connection. Clearing the page's memory doesn't change it
+      a.dev = (await hex(this.salt + 'dev' + a.ip + a.ua + (typeof m.d === 'string' ? m.d.slice(0, 200) : ''))).slice(0, 16); w.serializeAttachment(a); this.tell(w, { t: 'you', ...this.you(a.id) }); if (this.s.phase === 'load') this.ask() } return }
     w.serializeAttachment(a); if (!a.id) return;
     if (m.t === 'pick') this.pick(w, a, m.i, m.round);
     else if (m.t === 'name') this.name(w, a, m.name);
     else if (m.t === 'saw' && Array.isArray(m.p) && m.round === this.s.round && m.p.length === 6) this.saw.set(a.ip, { at: Date.now(), p: m.p.map((x, i) => Array.isArray(x) && m.k?.[i] === this.s.c[i]?.key && x.slice(0, 3).every(Number.isFinite) ? [cl(x[0], 0, 100), cl(x[1], 0, 200), cl(x[2], 0, 2000), x[3] === 1] : null) });
+    else if (m.t === 'claim') this.claim(w, a, m);
     else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 80)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 240) this.seen.delete(this.seen.keys().next().value); if ((this.s.phase === 'load' || this.s.phase === 'over') && !this.next) { this.findAt = 0; await this.wake(20) } }
   }
   // browsers can see the busy lists that turn this server away, so a few of them are asked what is trading.
@@ -104,9 +121,12 @@ export class Beach {
     if (i === null) { this.rows('DELETE FROM picks WHERE round=? AND id=?', s.round, a.id); return this.tell(w, { t: 'you', ...this.you(a.id) }) }
     const c = Number.isInteger(i) && s.c[i]; if (!c || c.done) return no('That one is gone');
     if (Date.now() - this.lastRead > 20e3) return no('Catching up with the coins');
-    if (this.rows('SELECT COUNT(*) k FROM picks WHERE round=? AND ip=? AND id<>?', s.round, a.ip, a.id)[0].k >= PER_IP) return no('Too many picks from this connection');
-    this.player(a.id);
-    this.rows('INSERT INTO picks(round,id,i,p,ip) VALUES(?,?,?,?,?) ON CONFLICT(round,id) DO UPDATE SET i=excluded.i, p=excluded.p', s.round, a.id, i, c.t, a.ip);
+    const others = this.rows('SELECT ip, dev FROM picks WHERE round=? AND id<>? AND (ip=? OR dev=?)', s.round, a.id, a.ip, a.dev);
+    if (others.filter(o => o.dev === a.dev).length >= a.same) return no('This device already has a turtle in this race');
+    if (others.length >= PER_HOME) return no('Your connection already has ' + PER_HOME + ' turtles in this race');
+    if (a.nt && this.rows('SELECT COUNT(*) k FROM picks WHERE round=? AND net=? AND id<>?', s.round, a.nt, a.id)[0].k >= PER_RENTED) return no('Too many turtles from this VPN. Try without it');
+    const why = this.player(a); if (why) return no(why);
+    this.rows('INSERT INTO picks(round,id,i,p,ip,dev,flag,net) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(round,id) DO UPDATE SET i=excluded.i, p=excluded.p', s.round, a.id, i, c.t, a.ip, a.dev, a.nt ? 'rented' : null, a.nt);
     this.tell(w, { t: 'you', ...this.you(a.id) });
   }
   name(w, a, v) {
@@ -114,7 +134,22 @@ export class Beach {
     if (!/^[A-Za-z0-9 _-]{3,16}$/.test(v) || flat.length < 3) return no('Use 3 to 16 letters or numbers');
     if (BAD.test(v) || BAD.test(flat) || TAKEN.test(flat)) return no('Pick a different name');
     if (this.rows('SELECT 1 FROM players WHERE name=? AND id<>?', v, a.id).length) return no('Someone has that name');
-    this.player(a.id); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
+    const nope = this.player(a); if (nope) return no(nope); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
+  }
+  /* where a winner wants to be paid. Off until the payout bot exists and PAYOUTS is set to on. One wallet is paid once a round */
+  claim(w, a, m) {
+    const no = why => this.tell(w, { t: 'claim', ok: false, why }); if (this.env.PAYOUTS !== 'on') return no('Payouts aren’t on yet');
+    const k = Number.isInteger(m.round) && this.rows('SELECT won, flag FROM picks WHERE round=? AND id=?', m.round, a.id)[0], R = k && this.rows('SELECT at FROM rounds WHERE round=?', m.round)[0]; if (!k?.won || !R) return no('There’s no win to pay out here'); if (Date.now() - R.at > CLAIM_DAYS * 864e5) return no('That round is too old to claim');
+    let real = false; try { real = typeof m.address === 'string' && MINT.test(m.address) && to58(un58(m.address)) === m.address } catch { } if (!real) return no('That isn’t a Solana address');
+    const had = this.rows('SELECT id, address FROM claims WHERE round=? AND (id=? OR address=?)', m.round, a.id, m.address)[0]; if (had) return had.id === a.id ? no('You already claimed this round') : no('That wallet is already being paid for this round');
+    this.rows('INSERT INTO claims VALUES(?,?,?,?,?)', m.round, a.id, m.address, Date.now(), k.flag ? 'hold' : 'due'); this.tell(w, { t: 'claim', ok: true, round: m.round, hold: !!k.flag });
+  }
+  /* after a round: a crowd of brand new players on the winner, or several winners sharing a connection, is held back for a person to look at */
+  suspect(round, i) {
+    const P = this.rows('SELECT k.id, k.ip, k.i, k.flag, p.born, p.n FROM picks k JOIN players p ON p.id=k.id WHERE k.round=?', round), W = P.filter(x => x.i === i), young = x => (x.born || 0) > Date.now() - FRESH && x.n < 4, Y = W.filter(young), all = P.filter(young); let k = 0;
+    const mark = (x, f) => { k++; this.rows('UPDATE picks SET flag=? WHERE round=? AND id=?', x.flag ? x.flag + ',' + f : f, round, x.id); x.flag = x.flag ? x.flag + ',' + f : f };
+    if (Y.length >= CROWD && Y.length * 2 > W.length && Y.length * 10 >= all.length * 6) for (const x of Y) mark(x, 'crowd');
+    const by = {}; for (const x of W) (by[x.ip] ||= []).push(x); for (const g of Object.values(by)) if (g.length > 1) for (const x of g.slice(1)) mark(x, 'shared'); return k;
   }
   webSocketClose(w, code) { try { w.close(code === 1005 || code === 1006 ? 1000 : code) } catch { } }
   webSocketError() { }
@@ -162,7 +197,7 @@ export class Beach {
     const all = this.next, s = this.s; this.next = null; let S; try { S = await this.curves(all.map(c => c.key)) } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); return }
     const good = c => { const q = S[c.key]; if (!q || q.done || q.p > TOP + 3 || q.p < c.p * .7 || q.p < 20) return false; c.p = q.p; c.sol = q.sol; c.mc = q.mc; return true }, spare = all.slice(6).filter(good), six = all.slice(0, 6).map(c => good(c) ? c : spare.shift()); if (six.some(c => !c)) return;
     const now = Date.now(); Object.assign(s, { round: s.round + 1, phase: 'pick', end: now + FULL, next: 0, res: null, c: await Promise.all(six.map(c => this.coin(c))) }); this.saw.clear(); this.lastRead = now; this.bench = []; this.benchAt = now - 34e3; await this.save(); this.all(this.view());
-    this.rows('DELETE FROM picks WHERE round<?', s.round - 300);
+    this.rows('DELETE FROM picks WHERE round<?', s.round - 600);
   }
   async coin(c) { return { mint: c.mint, key: await curveOf(c.mint), n: c.n, t: c.p, p0: c.p, sol: c.sol, mc: c.mc, fresh: c.fresh, stir: Date.now(), done: 0 } }
   async finish(i, mig) {
@@ -172,6 +207,7 @@ export class Beach {
       if (i == null) { this.rows('DELETE FROM picks WHERE round=?', s.round); return }
       this.rows('INSERT OR REPLACE INTO rounds VALUES(?,?,?,?,?)', s.round, c.mint, c.n, mig ? 1 : 0, Date.now());
       for (const k of this.rows('SELECT id, i, p FROM picks WHERE round=? AND won IS NULL', s.round)) { const won = k.i === i ? 1 : 0, pts = won ? worth(k.p) : 0; this.rows('UPDATE picks SET won=?, pts=? WHERE round=? AND id=?', won, pts, s.round, k.id); this.rows('UPDATE players SET n=n+1, won=won+?, pts=pts+?, best=MAX(best, (streak+1)*?), streak=(streak+1)*?, seen=? WHERE id=?', won, pts, won, won, Date.now(), k.id); hit[k.id] = 1 }
+      this.held = this.suspect(s.round, i);
     });
     await this.save(); const top = this.top();
     for (const w of this.socks()) { const id = w.deserializeAttachment()?.id; this.tell(w, { t: 'over', now: Date.now(), next: s.next, res: s.res, p: s.c.map(c => c.t), who: this.lastWho ||= this.who(), top, you: id ? this.you(id) : null }) } this.lastWho = null; this.find();
