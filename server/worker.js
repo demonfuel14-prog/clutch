@@ -1,3 +1,5 @@
+import { un58, to58, onCurve, curveOf, potWallet, PUMP } from './sol.js';
+import { Bank } from './bank.js';
 /* Clutch server. One object, the Beach, runs the round that everyone shares.
    It decides which coins race, follows how far along they are, locks picks, scores them and keeps the leaderboard.
    Browsers only ever send "I pick number 3" or "call me this": every number that counts is worked out here. */
@@ -5,12 +7,10 @@
 const FULL = 600e3, LOCK = 300e3, REST = 16e3, TICK = 4e3, SOCKETS_PER_IP = 25;
 /* ---------- one person, one turtle. Nothing here can prove who somebody is, so each rule just makes faking slower and dearer ---------- */
 const PER_HOME = 3,        // players who can pick in one round from one internet connection
-  NEW_PER_HOME = 6,        // brand new players one connection can make in a day
-  FRESH = 3600e3,          // a player counts as brand new for its first hour
-  CROWD = 5,               // this many brand new players on the same turtle looks organised
-  CLAIM_DAYS = 2;
+  NEW_PER_HOME = 6;        // brand new players one connection can make in a day
+
 // rented servers and VPNs. Plenty of real people use a VPN, so they can play, but one provider only gets so many turtles
-// a round and its winners are held for a look. Apple's private relay (Cloudflare, Akamai, Fastly) is left out: that is ordinary iPhones
+// a round. Apple's private relay (Cloudflare, Akamai, Fastly) is left out: that is ordinary iPhones
 const PER_RENTED = 12, RENTED = /amazon|\baws\b|google cloud|microsoft|\bazure|digital ?ocean|linode|vultr|choopa|constant company|\bovh|hetzner|contabo|leaseweb|\bm247|datacamp|cdn77|scaleway|oracle|alibaba|tencent|hostinger|\bionos|hosting|\bvpn|\bproxy|data ?cent(er|re)|\bcolocation|quadranet|psychz|zenlayer|hostroyale|packethub|tzulo|clouvider|ipxo/i;
 const SWAP = { still: 75e3, least: 45e3, fell: .55, floor: 25 }, LOW = 30, TOP = 72, BAR = { tx: 20, vol: 500, sol: .15 };
 // Solana's free readers turn Cloudflare away, so progress comes from Jupiter (two addresses), backed up by what a few
@@ -26,28 +26,6 @@ const FIRST = 'Sandy,Salty,Sunny,Speedy,Sleepy,Lucky,Brave,Breezy,Tidal,Coral,Me
 const nick = id => { const n = parseInt(id.slice(0, 8), 16); return FIRST[n % 16] + ' ' + LAST[(n >>> 4) % 12] + ' ' + ((n >>> 9) % 90 + 10) };
 // an IPv6 home gets billions of addresses, so only the part that names the home counts
 const home = ip => { if (!ip.includes(':')) return ip; const [a, b] = ip.split('::'), l = a.split(':'), r = b == null ? [] : b.split(':'); while (b != null && l.length + r.length < 8) l.push('0'); return [...l, ...r].slice(0, 4).map(x => x.replace(/^0+(?=.)/, '')).join(':') };
-
-/* the address of a coin's bonding curve, worked out from the coin itself */
-const A58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz', PUMP = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', Q = (1n << 255n) - 19n;
-const un58 = s => { let n = 0n; for (const c of s) n = n * 58n + BigInt(A58.indexOf(c)); const o = new Uint8Array(32); for (let i = 31; i >= 0; i--) { o[i] = Number(n & 255n); n >>= 8n } return o };
-const to58 = b => { let n = 0n, z = ''; for (const x of b) n = n * 256n + BigInt(x); let s = ''; while (n) { s = A58[Number(n % 58n)] + s; n /= 58n } for (const x of b) { if (x) break; z += '1' } return z + s };
-const pw = (b, e) => { let r = 1n; b %= Q; while (e) { if (e & 1n) r = r * b % Q; b = b * b % Q; e >>= 1n } return r }, D = (Q - 121665n) * pw(121666n, Q - 2n) % Q;
-const onCurve = h => { let y = 0n; for (let i = 31; i >= 0; i--) y = y * 256n + BigInt(i === 31 ? h[i] & 127 : h[i]); if (y >= Q) return false; const y2 = y * y % Q, x2 = (y2 - 1n + Q) * pw(D * y2 + 1n, Q - 2n) % Q; return x2 === 0n || pw(x2, (Q - 1n) / 2n) === 1n };
-export const curveOf = async mint => { const seed = new TextEncoder().encode('bonding-curve'), tail = new TextEncoder().encode('ProgramDerivedAddress'), m = un58(mint), p = un58(PUMP); for (let bump = 255; bump > 0; bump--) { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...seed, ...m, bump, ...p, ...tail]))); if (!onCurve(h)) return to58(h) } };
-
-/* the pot wallet. The key only ever lives in the POT_KEY secret; the one thing that leaves this function is the wallet's public address */
-const PK8 = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-const bytes58 = (s, len) => { let n = 0n; for (const c of s) { const i = A58.indexOf(c); if (i < 0) throw 0; n = n * 58n + BigInt(i) } const o = new Uint8Array(len); for (let i = len - 1; i >= 0; i--) { o[i] = Number(n & 255n); n >>= 8n } if (n) throw 0; return o };
-export const potWallet = async text => {
-  try {
-    const t = String(text || '').trim().replace(/^["']|["']$/g, ''); if (!t) return { ok: false, why: 'empty' };
-    const raw = t[0] === '[' ? Uint8Array.from(JSON.parse(t)) : t.length > 60 ? bytes58(t, 64) : bytes58(t, 32); if (raw.length !== 64) return { ok: false, why: raw.length === 32 ? 'this is an address or a short key, not a full private key' : 'wrong length' };
-    const key = await crypto.subtle.importKey('pkcs8', new Uint8Array([...PK8, ...raw.slice(0, 32)]), { name: 'Ed25519' }, false, ['sign']), pub = await crypto.subtle.importKey('raw', raw.slice(32), { name: 'Ed25519' }, false, ['verify']), m = new TextEncoder().encode('clutch');
-    // sign something and check it: only true if the two halves belong together
-    if (!await crypto.subtle.verify('Ed25519', pub, await crypto.subtle.sign('Ed25519', key, m), m)) return { ok: false, why: 'the key does not match itself' };
-    return { ok: true, address: to58(raw.slice(32)), key };
-  } catch { return { ok: false, why: 'not a Solana private key' } }
-};
 
 export default {
   async fetch(req, env) {
@@ -74,7 +52,9 @@ export class Beach {
       q.exec('CREATE TABLE IF NOT EXISTS rounds(round INTEGER PRIMARY KEY, mint TEXT, name TEXT, mig INTEGER, at INTEGER)');
       for (const [t, c] of [['players', 'born INTEGER'], ['players', 'home TEXT'], ['players', 'dev TEXT'], ['picks', 'dev TEXT'], ['picks', 'flag TEXT'], ['picks', 'net TEXT']]) try { q.exec('ALTER TABLE ' + t + ' ADD COLUMN ' + c) } catch { }
       q.exec('CREATE INDEX IF NOT EXISTS by_home ON players(home, born)'); q.exec('CREATE INDEX IF NOT EXISTS by_dev ON players(dev)');
-      q.exec('CREATE TABLE IF NOT EXISTS claims(round INTEGER, id TEXT, address TEXT, at INTEGER, state TEXT, PRIMARY KEY(round, id), UNIQUE(round, address))');
+      this.bank = new Bank(this);
+      // test players, cleared once at the owner's request before launch
+      if (!await ctx.storage.get('wipe1')) { for (const n of ['Tidal Flipper 49', 'Speedy Flipper 97', 'Zippy Loggerhead 62']) for (const p of q.exec('SELECT id FROM players WHERE name=?', n).toArray()) { q.exec('DELETE FROM picks WHERE id=?', p.id); q.exec('DELETE FROM players WHERE id=?', p.id) } await ctx.storage.put('wipe1', 1) }
       this.s = await ctx.storage.get('s') || { round: 0, phase: 'load', end: 0, next: 0, c: [], res: null };
       this.salt = await ctx.storage.get('salt'); if (!this.salt) { this.salt = crypto.randomUUID(); await ctx.storage.put('salt', this.salt) }
     });
@@ -86,7 +66,7 @@ export class Beach {
   all(m) { const t = JSON.stringify(m); for (const w of this.socks()) try { w.send(t) } catch { } }
 
   async fetch(req) {
-    if (new URL(req.url).pathname === '/health') { const pot = this.env.POT_KEY ? await potWallet(this.env.POT_KEY) : null; return Response.json({ pot: pot && (pot.ok ? pot.address.slice(0, 4) + '…' + pot.address.slice(-4) : pot.why), round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, held: this.held, trouble: this.err }); }
+    if (new URL(req.url).pathname === '/health') { if (this.bank.busy()) await this.wake(50); const pot = this.env.POT_KEY ? await potWallet(this.env.POT_KEY) : null; return Response.json({ pot: pot && (pot.ok ? pot.address.slice(0, 4) + '…' + pot.address.slice(-4) : pot.why), round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, trouble: this.err, bank: { ...this.bank.health(), fees: this.bank.feeNote || undefined } }); }
     const net = decodeURIComponent(req.headers.get('x-net') || ''), rented = RENTED.test(net) ? 1 : 0, ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16), nt = rented ? (await hex(this.salt + 'net' + (req.headers.get('x-asn') || net))).slice(0, 16) : null;
     const ua = String(req.headers.get('User-Agent') || '').slice(0, 300);
     if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
@@ -98,13 +78,13 @@ export class Beach {
   }
   async wake(ms) { const at = await this.ctx.storage.getAlarm(); if (at == null || at > Date.now() + ms) await this.ctx.storage.setAlarm(Date.now() + ms) }
 
-  view() { const s = this.s; return { t: 'round', now: Date.now(), round: s.round, phase: s.phase, end: s.end, next: s.next, res: s.res, usd: this.usd, on: this.socks().length, who: this.who(), c: s.c.map(({ mint, key, n, t, p0, sol, mc, fresh, done }) => ({ mint, key, n, p: t, p0, sol, mc, fresh, done: !!done })), top: this.top() } }
+  view() { const s = this.s; return { t: 'round', now: Date.now(), round: s.round, phase: s.phase, end: s.end, next: s.next, res: s.res, usd: this.usd, bank: this.bank.view(), on: this.socks().length, who: this.who(), c: s.c.map(({ mint, key, n, t, p0, sol, mc, fresh, done }) => ({ mint, key, n, p: t, p0, sol, mc, fresh, done: !!done })), top: this.top() } }
   who() { const o = [0, 0, 0, 0, 0, 0]; if (this.s.phase === 'load') return o; for (const r of this.rows('SELECT i, COUNT(*) k FROM picks WHERE round=? GROUP BY i', this.s.round)) o[r.i] = r.k; return o }
   top() { return this.rows('SELECT name, pts, won, n FROM players WHERE pts>0 ORDER BY pts DESC, n ASC LIMIT 10') }
   you(id) {
     const r = this.rows('SELECT name, pts, n, won, streak, best FROM players WHERE id=?', id)[0] || { name: nick(id), pts: 0, n: 0, won: 0, streak: 0, best: 0 };
     r.rank = r.pts ? this.rows('SELECT COUNT(*) k FROM players WHERE pts>?', r.pts)[0].k + 1 : 0;
-    const k = this.rows('SELECT i, p FROM picks WHERE round=? AND id=?', this.s.round, id)[0]; r.pick = k ? k.i : null; r.pickP = k ? k.p : 0; return r;
+    const k = this.rows('SELECT i, p FROM picks WHERE round=? AND id=?', this.s.round, id)[0]; r.pick = k ? k.i : null; r.pickP = k ? k.p : 0; r.wins = this.bank.on ? this.bank.mine(id) : []; return r;
   }
   // returns why not, when this player can't be made
   player(a) { const id = a.id, now = Date.now(); if (this.rows('SELECT 1 FROM players WHERE id=?', id).length) return; if (this.rows('SELECT COUNT(*) k FROM players WHERE home=? AND born>?', a.ip, now - 864e5)[0].k >= NEW_PER_HOME) return 'Too many new players from this connection today'; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen,born,home,dev) VALUES(?,?,?,?,?,?)', id, name, now, now, a.ip, a.dev) }
@@ -150,29 +130,20 @@ export class Beach {
     if (this.rows('SELECT 1 FROM players WHERE name=? AND id<>?', v, a.id).length) return no('Someone has that name');
     const nope = this.player(a); if (nope) return no(nope); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
   }
-  /* where a winner wants to be paid. Off until the payout bot exists and PAYOUTS is set to on. One wallet is paid once a round */
-  claim(w, a, m) {
-    const no = why => this.tell(w, { t: 'claim', ok: false, why }); if (this.env.PAYOUTS !== 'on') return no('Payouts aren’t on yet');
-    const k = Number.isInteger(m.round) && this.rows('SELECT won, flag FROM picks WHERE round=? AND id=?', m.round, a.id)[0], R = k && this.rows('SELECT at FROM rounds WHERE round=?', m.round)[0]; if (!k?.won || !R) return no('There’s no win to pay out here'); if (Date.now() - R.at > CLAIM_DAYS * 864e5) return no('That round is too old to claim');
-    let real = false; try { real = typeof m.address === 'string' && MINT.test(m.address) && to58(un58(m.address)) === m.address } catch { } if (!real) return no('That isn’t a Solana address');
-    const had = this.rows('SELECT id, address FROM claims WHERE round=? AND (id=? OR address=?)', m.round, a.id, m.address)[0]; if (had) return had.id === a.id ? no('You already claimed this round') : no('That wallet is already being paid for this round');
-    this.rows('INSERT INTO claims VALUES(?,?,?,?,?)', m.round, a.id, m.address, Date.now(), k.flag ? 'hold' : 'due'); this.tell(w, { t: 'claim', ok: true, round: m.round, hold: !!k.flag });
-  }
-  /* after a round: a crowd of brand new players on the winner, or several winners sharing a connection, is held back for a person to look at */
-  suspect(round, i) {
-    const P = this.rows('SELECT k.id, k.ip, k.i, k.flag, p.born, p.n FROM picks k JOIN players p ON p.id=k.id WHERE k.round=?', round), W = P.filter(x => x.i === i), young = x => (x.born || 0) > Date.now() - FRESH && x.n < 4, Y = W.filter(young), all = P.filter(young); let k = 0;
-    const mark = (x, f) => { k++; this.rows('UPDATE picks SET flag=? WHERE round=? AND id=?', x.flag ? x.flag + ',' + f : f, round, x.id); x.flag = x.flag ? x.flag + ',' + f : f };
-    if (Y.length >= CROWD && Y.length * 2 > W.length && Y.length * 10 >= all.length * 6) for (const x of Y) mark(x, 'crowd');
-    const by = {}; for (const x of W) (by[x.ip] ||= []).push(x); for (const g of Object.values(by)) if (g.length > 1) for (const x of g.slice(1)) mark(x, 'shared'); return k;
-  }
+  async claim(w, a, m) { const why = await this.bank.claim(a.id, m.round, m.address); this.tell(w, { t: 'claim', ok: !why, why, round: m.round }); if (!why) this.tell(w, { t: 'you', ...this.you(a.id) }) }
+  // the bank calls these when a round has been shared out, and when a payment has landed
+  each(id, f) { for (const w of this.socks()) if (w.deserializeAttachment()?.id === id) f(w) }
+  settled(round, ids) { for (const id of ids) this.each(id, w => this.tell(w, { t: 'you', settled: round, ...this.you(id) })) }
+  paid(id) { this.each(id, w => this.tell(w, { t: 'you', paid: true, ...this.you(id) })) }
   webSocketClose(w, code) { try { w.close(code === 1005 || code === 1006 ? 1000 : code) } catch { } }
   webSocketError() { }
 
   /* ---------- the clock: runs every few seconds while anyone is watching, and sleeps when nobody is ---------- */
   async alarm() {
     try { await this.turn() } catch (e) { this.err.turn = String(e?.message || e).slice(0, 160) }
-    const s = this.s, on = this.socks().length, now = Date.now(); let ms = TICK;
-    if (!on) { if (s.phase === 'pick' || s.phase === 'run') { if (!this.who().some(Boolean)) { s.phase = 'load'; s.c = []; this.next = null; await this.save(); return } ms = 15e3 } else return }
+    await this.bank.turn();
+    const s = this.s, on = this.socks().length, now = Date.now(), busy = this.bank.busy(); let ms = TICK;
+    if (!on) { if (s.phase === 'pick' || s.phase === 'run') { if (!this.who().some(Boolean)) { s.phase = 'load'; s.c = []; this.next = null; await this.save(); if (!busy) return; ms = 5e3 } else ms = busy ? 5e3 : 15e3 } else if (busy) ms = 5e3; else return }
     else if (s.phase === 'load') ms = 1500; else if (s.phase === 'over') ms = this.next ? cl(s.next - now, 200, TICK) : 1500;
     if (s.phase === 'pick') ms = Math.min(ms, Math.max(200, s.end - FULL + LOCK - now)); if (s.phase === 'run' && s.end > now) ms = Math.min(ms, Math.max(200, s.end - now));
     await this.ctx.storage.setAlarm(now + ms);
@@ -188,7 +159,7 @@ export class Beach {
     if (done) return this.finish(done[1], true);
     if (left <= 0) { if (Date.now() - this.lastRead < 20e3) return this.finish(s.c.reduce((b, c, i) => c.t > s.c[b].t ? i : b, 0), false); if (left < -15e3) return this.finish(null); return }
     if (s.phase === 'pick' && left > FULL - LOCK + SWAP.least) { this.scout(); await this.swap() }
-    this.all({ t: 'p', p: s.c.map(c => [+c.t.toFixed(2), +c.sol.toFixed(3), Math.round(c.mc * 10) / 10]), who: this.who(), on: this.socks().length, usd: this.usd, age: Date.now() - this.lastRead });
+    this.all({ t: 'p', p: s.c.map(c => [+c.t.toFixed(2), +c.sol.toFixed(3), Math.round(c.mc * 10) / 10]), who: this.who(), on: this.socks().length, usd: this.usd, bank: this.bank.view(), age: Date.now() - this.lastRead });
   }
   // ask a few browsers, on different connections, what Solana says right now. Their answers are used on the next turn
   look() { const by = {}; for (const w of this.socks()) { const a = w.deserializeAttachment(); if (a?.id) (by[a.ip] ||= []).push(w) } const L = Object.values(by); this.eyes = Math.min(L.length, 5); for (let k = 0; k < 5 && L.length; k++) { const g = L.splice(Math.random() * L.length | 0, 1)[0]; this.tell(g[Math.random() * g.length | 0], { t: 'look', round: this.s.round, k: this.s.c.map(c => c.key) }) } }
@@ -221,7 +192,7 @@ export class Beach {
       if (i == null) { this.rows('DELETE FROM picks WHERE round=?', s.round); return }
       this.rows('INSERT OR REPLACE INTO rounds VALUES(?,?,?,?,?)', s.round, c.mint, c.n, mig ? 1 : 0, Date.now());
       for (const k of this.rows('SELECT id, i, p FROM picks WHERE round=? AND won IS NULL', s.round)) { const won = k.i === i ? 1 : 0, pts = won ? worth(k.p) : 0; this.rows('UPDATE picks SET won=?, pts=? WHERE round=? AND id=?', won, pts, s.round, k.id); this.rows('UPDATE players SET n=n+1, won=won+?, pts=pts+?, best=MAX(best, (streak+1)*?), streak=(streak+1)*?, seen=? WHERE id=?', won, pts, won, won, Date.now(), k.id); hit[k.id] = 1 }
-      this.held = this.suspect(s.round, i);
+      this.bank.roundOver(s.round, mig);
     });
     await this.save(); const top = this.top();
     for (const w of this.socks()) { const id = w.deserializeAttachment()?.id; this.tell(w, { t: 'over', now: Date.now(), next: s.next, res: s.res, p: s.c.map(c => c.t), who: this.lastWho ||= this.who(), top, you: id ? this.you(id) : null }) } this.lastWho = null; this.find();
