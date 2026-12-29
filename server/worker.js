@@ -54,6 +54,8 @@ export class Beach {
     if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, trouble: this.err });
     const ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16);
     if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
+    // the beach was empty for a while: start clean instead of showing an old result
+    if (this.s.phase === 'over' && Date.now() > this.s.next + 20e3) { this.s.phase = 'load'; this.s.c = []; this.s.res = null; this.findAt = 0; await this.save() }
     const pair = new WebSocketPair(), mine = pair[1]; this.ctx.acceptWebSocket(mine); mine.serializeAttachment({ ip });
     this.tell(mine, this.view()); await this.wake(50);
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -81,7 +83,7 @@ export class Beach {
     w.serializeAttachment(a); if (!a.id) return;
     if (m.t === 'pick') this.pick(w, a, m.i, m.round);
     else if (m.t === 'name') this.name(w, a, m.name);
-    else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 80)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 240) this.seen.delete(this.seen.keys().next().value); if (this.s.phase === 'load' && !this.next) { this.findAt = 0; await this.wake(20) } }
+    else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 80)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 240) this.seen.delete(this.seen.keys().next().value); if ((this.s.phase === 'load' || this.s.phase === 'over') && !this.next) { this.findAt = 0; await this.wake(20) } }
   }
   // browsers can see the busy lists that turn this server away, so a few of them are asked what is trading.
   // It is only a tip: every coin is looked up here before it can race, and ranked on numbers from here
