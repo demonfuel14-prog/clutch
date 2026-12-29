@@ -274,7 +274,7 @@ function live(dt){if(shared)return follow(dt);if(phase==='load'){if(next)begin()
 const store=()=>{try{localStorage.setItem(mode==='live'?(shared?'clutch-shared':'clutch-calls'):'clutch-practice2',JSON.stringify(me))}catch{}};
 function finish(w,mig){phase='over';wait=mode==='live'?14:8;const won=pick===w.i,pay=mig?pot+jar:pot,pts=worth(pickP),each=pay*pts/(pts+Math.max(0,w.who-1)*50);result={w,mig,won,pay,each,pts,had:pick!=null};if(pick!=null){me.n++;if(won){me.won++;me.pts=(me.pts||0)+pts;me.streak++;me.best=Math.max(me.best,me.streak)}else me.streak=0;me.log=[{w:w.n,m:w.mint,mig,you:C[pick].n,ok:won,pts:won?pts:0,from:pickP,at:Date.now()},...me.log].slice(0,6);store()}if(mode==='live'&&!shared){keep();lineUp()}
  jar=mig?pot/3:jar+pot/3;if(mig){w.swim=.001;splash(w.x,END+.5);sfx(won?'win':'splash')}else if(won)sfx('win');dock(true);board();if(won)setTimeout(()=>claim(w),mig?3200:1200)}
-let pickP=0;const worth=p=>Math.max(1,Math.round(100-p));let nudge=0;function choose(i){if(shared&&phase==='pick'&&!C[i].dig&&!(C[i].delay>0)&&!send({t:'pick',i:pick===i?null:i,round})){news='Reconnecting. Try again in a moment';newsT=3;dock();return}if(phase!=='pick'){if(phase==='run'){nudge=2.5;dock()}return}if(C[i].dig||C[i].delay>0)return;const c=C[i];if(pick!=null)C[pick].who--;if(pick===i){pick=null}else{pick=i;pickP=at(c);c.who++;puff(c.x,c.z,10);sfx('pick')}keep();dock(true)}
+let pickP=0;const worth=p=>Math.max(1,Math.round(100-p));let nudge=0;function choose(i){if(shared&&phase==='pick'&&!C[i].dig&&!send({t:'pick',i:pick===i?null:i,round})){news='Reconnecting. Try again in a moment';newsT=3;dock();return}if(phase!=='pick'){if(phase==='run'){nudge=2.5;dock()}return}if(C[i].dig)return;const c=C[i];if(pick!=null)C[pick].who--;if(pick===i){pick=null}else{pick=i;pickP=at(c);c.who++;puff(c.x,c.z,10);sfx('pick')}keep();dock(true)}
 
 /* ---------- the shared round: the server runs it, everyone watches the same six ----------
  If the server can't be reached, the page quietly runs its own round, the way the preview did. */
@@ -292,11 +292,12 @@ function heard(m){if(m.now)skew=m.now-Date.now();if(m.top){topTen=m.top}if(m.on!
   else if(m.phase==='over'){if(phase==='load'){hatchRound(m,true)}wait=Math.max(2,(m.next-m.now)/1e3)}
   else if(phase==='over'&&wait>2.5&&fin==null&&result){hold=m}else hatchRound(m)}
  else if(m.t==='you'||m.t==='no'||m.t==='badname'){if(m.t==='badname'){nameSay(m.why);return}if(m.t==='no'){news=m.why;newsT=4}if(m.named)naming=false;you(m)}
- else if(m.t==='scout'){tip();return} else if(m.t==='lock'){if(phase==='pick'){phase='run';dock(true)}}
+ else if(m.t==='scout'){tip();return} else if(m.t==='look'){witness(m);return} else if(m.t==='lock'){if(phase==='pick'){phase='run';dock(true)}}
  else if(m.t==='p'&&['pick','run'].includes(phase)){lastRead=Date.now()-(m.age||0);m.p.forEach(([p,s,mc],i)=>{const c=C[i];if(!c||c.dig||c.done)return;const d=s-c.sol;if(Math.abs(d)>.08)pop(c,(d>0?'+':'−')+Math.abs(d).toFixed(Math.abs(d)<1?2:1)+' SOL',d>0);if(d<-1.5)gull(c);c.sol=s;c.mc=mc;c.t=p});count(m.who)}
  else if(m.t==='swap'&&C[m.i]){C[m.i].dig=m.c;news=`${m.was} died. ${m.c.n} is in`;newsT=7;dock(true)}
  else if(m.t==='over'){if(!['pick','run'].includes(phase))return;fin={...m.res,you:m.you,at:Date.now(),wait:Math.max(6,(m.next-m.now)/1e3)};count(m.who);m.p.forEach((p,i)=>{if(C[i]&&!C[i].dig)C[i].t=p});if(fin.dud){const w=fin.wait;fin=null;phase='over';wait=w;result={dud:true};pick=null;dock(true)}else if(fin.mig){const c=C[fin.i];c.done=Date.now();c.t=100}}
  board();words()}
+async function witness(m){try{const S=await curves(m.k);send({t:'saw',round:m.round,k:m.k,p:m.k.map(k=>{const s=S[k];return s?[+s.p.toFixed(3),+s.sol.toFixed(3),+s.mc.toFixed(1),s.done?1:0]:null})})}catch{}}
 let tipping=false;async function tip(){if(tipping||document.hidden)return;tipping=true;try{const L=await findSix(true,'raw');if(L.length)send({t:'seen',m:L})}catch{}tipping=false}
 const count=w=>{if(w)w.forEach((n,i)=>{if(C[i])C[i].who=n})};
 function you(m){mine_=m;Object.assign(me,{pts:m.pts,n:m.n,won:m.won,streak:m.streak,best:m.best});if(['pick','run'].includes(phase)){pick=m.pick;pickP=m.pickP}dock(true)}

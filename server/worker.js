@@ -4,8 +4,9 @@
 
 const FULL = 600e3, LOCK = 300e3, REST = 16e3, TICK = 4e3, PER_IP = 4, SOCKETS_PER_IP = 25;
 const SWAP = { still: 75e3, least: 45e3, fell: .55, floor: 25 }, LOW = 30, TOP = 72, BAR = { tx: 20, vol: 500, sol: .15 };
-// Solana's free readers turn Cloudflare away, so progress comes from Jupiter, which follows every pump.fun curve
-const JUP = 'https://datapi.jup.ag/v1/', SOL = 'So11111111111111111111111111111111111111112', MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+// Solana's free readers turn Cloudflare away, so progress comes from Jupiter (two addresses), backed up by what a few
+// visitors' browsers read from Solana themselves. With a secret named RPC_URL (a Solana address with its own key) it reads the chain directly
+const JUP = ['https://datapi.jup.ag/v1/assets/search?query=', 'https://lite-api.jup.ag/tokens/v2/search?query='], SOL = 'So11111111111111111111111111111111111111112', MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const BAD = /n[i1]gg|f[a4]gg|k[i1]ke|r[a4]pe|r[e3]t[a4]rd|h[i1]tl|n[a4]zi|p[o0]rn|hent|c[u]nt|puss|d[i1]ck|c[o0]ck|cum|tits|jeet|pedo|epst|s[e3]x|sh[i1]t|fuck/i;
 const TAKEN = /clutch|admin|offic|support|moderat|payout|winner/i;
 const cl = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), nap = ms => new Promise(r => setTimeout(r, ms));
@@ -16,6 +17,14 @@ const FIRST = 'Sandy,Salty,Sunny,Speedy,Sleepy,Lucky,Brave,Breezy,Tidal,Coral,Me
 const nick = id => { const n = parseInt(id.slice(0, 8), 16); return FIRST[n % 16] + ' ' + LAST[(n >>> 4) % 12] + ' ' + ((n >>> 9) % 90 + 10) };
 // an IPv6 home gets billions of addresses, so only the part that names the home counts
 const home = ip => { if (!ip.includes(':')) return ip; const [a, b] = ip.split('::'), l = a.split(':'), r = b == null ? [] : b.split(':'); while (b != null && l.length + r.length < 8) l.push('0'); return [...l, ...r].slice(0, 4).map(x => x.replace(/^0+(?=.)/, '')).join(':') };
+
+/* the address of a coin's bonding curve, worked out from the coin itself */
+const A58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz', PUMP = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', Q = (1n << 255n) - 19n;
+const un58 = s => { let n = 0n; for (const c of s) n = n * 58n + BigInt(A58.indexOf(c)); const o = new Uint8Array(32); for (let i = 31; i >= 0; i--) { o[i] = Number(n & 255n); n >>= 8n } return o };
+const to58 = b => { let n = 0n, z = ''; for (const x of b) n = n * 256n + BigInt(x); let s = ''; while (n) { s = A58[Number(n % 58n)] + s; n /= 58n } for (const x of b) { if (x) break; z += '1' } return z + s };
+const pw = (b, e) => { let r = 1n; b %= Q; while (e) { if (e & 1n) r = r * b % Q; b = b * b % Q; e >>= 1n } return r }, D = (Q - 121665n) * pw(121666n, Q - 2n) % Q;
+const onCurve = h => { let y = 0n; for (let i = 31; i >= 0; i--) y = y * 256n + BigInt(i === 31 ? h[i] & 127 : h[i]); if (y >= Q) return false; const y2 = y * y % Q, x2 = (y2 - 1n + Q) * pw(D * y2 + 1n, Q - 2n) % Q; return x2 === 0n || pw(x2, (Q - 1n) / 2n) === 1n };
+export const curveOf = async mint => { const seed = new TextEncoder().encode('bonding-curve'), tail = new TextEncoder().encode('ProgramDerivedAddress'), m = un58(mint), p = un58(PUMP); for (let bump = 255; bump > 0; bump--) { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...seed, ...m, bump, ...p, ...tail]))); if (!onCurve(h)) return to58(h) } };
 
 export default {
   async fetch(req, env) {
@@ -33,7 +42,7 @@ export default {
 
 export class Beach {
   constructor(ctx, env) {
-    this.ctx = ctx; this.env = env; this.next = null; this.bench = []; this.benchAt = 0; this.finding = false; this.thin = 0; this.err = {}; this.seen = new Map(); this.lastRead = 0; this.usd = 0;
+    this.ctx = ctx; this.env = env; this.next = null; this.bench = []; this.benchAt = 0; this.finding = false; this.thin = 0; this.err = {}; this.seen = new Map(); this.saw = new Map(); this.jupAt = 0; this.jupWait = 0; this.lastRead = 0; this.usd = 0;
     ctx.blockConcurrencyWhile(async () => {
       const q = ctx.storage.sql;
       q.exec('CREATE TABLE IF NOT EXISTS players(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, pts INTEGER DEFAULT 0, n INTEGER DEFAULT 0, won INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, best INTEGER DEFAULT 0, seen INTEGER)');
@@ -83,6 +92,7 @@ export class Beach {
     w.serializeAttachment(a); if (!a.id) return;
     if (m.t === 'pick') this.pick(w, a, m.i, m.round);
     else if (m.t === 'name') this.name(w, a, m.name);
+    else if (m.t === 'saw' && Array.isArray(m.p) && m.round === this.s.round && m.p.length === 6) this.saw.set(a.ip, { at: Date.now(), p: m.p.map((x, i) => Array.isArray(x) && m.k?.[i] === this.s.c[i]?.key && x.slice(0, 3).every(Number.isFinite) ? [cl(x[0], 0, 100), cl(x[1], 0, 200), cl(x[2], 0, 2000), x[3] === 1] : null) });
     else if (m.t === 'seen' && Array.isArray(m.m)) { for (const x of m.m.slice(0, 80)) if (typeof x === 'string' && MINT.test(x)) this.seen.set(x, Date.now()); while (this.seen.size > 240) this.seen.delete(this.seen.keys().next().value); if ((this.s.phase === 'load' || this.s.phase === 'over') && !this.next) { this.findAt = 0; await this.wake(20) } }
   }
   // browsers can see the busy lists that turn this server away, so a few of them are asked what is trading.
@@ -131,20 +141,30 @@ export class Beach {
     if (s.phase === 'pick' && left > FULL - LOCK + SWAP.least) { this.scout(); await this.swap() }
     this.all({ t: 'p', p: s.c.map(c => [+c.t.toFixed(2), +c.sol.toFixed(3), Math.round(c.mc * 10) / 10]), who: this.who(), on: this.socks().length, usd: this.usd, age: Date.now() - this.lastRead });
   }
+  // ask a few browsers, on different connections, what Solana says right now. Their answers are used on the next turn
+  look() { const by = {}; for (const w of this.socks()) { const a = w.deserializeAttachment(); if (a?.id) (by[a.ip] ||= []).push(w) } const L = Object.values(by); this.eyes = Math.min(L.length, 5); for (let k = 0; k < 5 && L.length; k++) { const g = L.splice(Math.random() * L.length | 0, 1)[0]; this.tell(g[Math.random() * g.length | 0], { t: 'look', round: this.s.round, k: this.s.c.map(c => c.key) }) } }
+  told() {
+    const now = Date.now(), W = [...this.saw.values()].filter(w => now - w.at < 7e3), out = {}; this.saw.clear(); if (!W.length) return null;
+    this.s.c.forEach((c, i) => { const v = W.map(w => w.p[i]).filter(Boolean); if (!v.length) return; const done = v.filter(x => x[3]).length; if (done * 2 > v.length && (done > 1 || (this.eyes || 1) < 2)) { out[c.mint] = { done: true, p: 100, sol: c.sol, mc: c.mc }; return } const m = v.filter(x => !x[3]).sort((a, b) => a[0] - b[0])[(v.length - done) >> 1]; if (m) out[c.mint] = { done: false, p: Math.min(m[0], 99.9), sol: m[1], mc: m[2] } });
+    return Object.keys(out).length ? out : null;
+  }
   async read() {
-    const s = this.s; let S; try { S = await this.curves(s.c.map(c => c.key)); delete this.err.read } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); return }
-    const gap = Date.now() - (this.lastRead || s.c[0]?.stir || 0), fin = s.c.filter(c => S[c.key]?.done && !c.done); if (gap > 25e3 && fin.length > 1) { this.muddle = true; return }
+    const s = this.s, now = Date.now(), far = now - this.jupAt; let S = null; const seen = this.told();
+    if (seen && far < 11e3) S = seen;
+    else { try { S = await this.curves(s.c.map(c => c.mint)); this.jupAt = Date.now(); delete this.err.read } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); S = seen } }
+    this.look(); if (!S) return;
+    const gap = Date.now() - (this.lastRead || s.c[0]?.stir || 0), fin = s.c.filter(c => S[c.mint]?.done && !c.done); if (gap > 25e3 && fin.length > 1) { this.muddle = true; return }
     // two in the same look: the one that was further along got there first
     fin.sort((a, b) => b.t - a.t).forEach((c, k) => { c.done = Date.now() + k; c.t = 100 });
-    for (const c of s.c) { const q = S[c.key]; if (!q || q.done) continue; if (Math.abs(q.sol - c.sol) > .02) c.stir = Date.now(); c.sol = q.sol; c.mc = q.mc; c.t = q.p } this.lastRead = Date.now();
+    for (const c of s.c) { const q = S[c.mint]; if (!q || q.done) continue; if (Math.abs(q.sol - c.sol) > .02) c.stir = Date.now(); c.sol = q.sol; c.mc = q.mc; c.t = q.p } this.lastRead = Date.now();
   }
   async begin() {
     const all = this.next, s = this.s; this.next = null; let S; try { S = await this.curves(all.map(c => c.key)) } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); return }
     const good = c => { const q = S[c.key]; if (!q || q.done || q.p > TOP + 3 || q.p < c.p * .7 || q.p < 20) return false; c.p = q.p; c.sol = q.sol; c.mc = q.mc; return true }, spare = all.slice(6).filter(good), six = all.slice(0, 6).map(c => good(c) ? c : spare.shift()); if (six.some(c => !c)) return;
-    const now = Date.now(); Object.assign(s, { round: s.round + 1, phase: 'pick', end: now + FULL, next: 0, res: null, c: six.map(c => this.coin(c)) }); this.lastRead = now; this.bench = []; this.benchAt = now - 34e3; await this.save(); this.all(this.view());
+    const now = Date.now(); Object.assign(s, { round: s.round + 1, phase: 'pick', end: now + FULL, next: 0, res: null, c: await Promise.all(six.map(c => this.coin(c))) }); this.saw.clear(); this.lastRead = now; this.bench = []; this.benchAt = now - 34e3; await this.save(); this.all(this.view());
     this.rows('DELETE FROM picks WHERE round<?', s.round - 300);
   }
-  coin(c) { return { mint: c.mint, key: c.key, n: c.n, t: c.p, p0: c.p, sol: c.sol, mc: c.mc, fresh: c.fresh, stir: Date.now(), done: 0 } }
+  async coin(c) { return { mint: c.mint, key: await curveOf(c.mint), n: c.n, t: c.p, p0: c.p, sol: c.sol, mc: c.mc, fresh: c.fresh, stir: Date.now(), done: 0 } }
   async finish(i, mig) {
     const s = this.s, c = s.c[i]; s.phase = 'over'; s.next = Date.now() + REST; s.res = i == null ? { dud: true } : { i, mig: !!mig }; const hit = {};
     // scores and "this round is over" are written together, so a restart can never pay the same round twice
@@ -164,26 +184,36 @@ export class Beach {
     this.bench = this.bench.filter(b => !s.c.some(o => o.key === b.key || o.n === b.n)); if (!this.bench.length) { this.benchAt = Math.min(this.benchAt, now - 21e3); return }
     let S; try { S = await this.curves(this.bench.map(b => b.key)) } catch { return } const b = this.bench.find(b => { const q = S[b.key]; if (!q || q.done || q.p < LOW || q.p > TOP + 2 || q.p < b.p * .8) return false; b.p = q.p; b.sol = q.sol; b.mc = q.mc; return true }); if (!b) { this.bench = []; return }
     // someone may have picked it while we were looking
-    if (s.phase !== 'pick' || !free(i)) return; const was = s.c[i].n; this.bench = this.bench.filter(x => x !== b); s.c[i] = this.coin(b); await this.save(); this.all({ t: 'swap', i, was, c: { ...s.c[i], p: s.c[i].t } });
+    if (s.phase !== 'pick' || !free(i)) return; const was = s.c[i].n; this.bench = this.bench.filter(x => x !== b); const fresh = await this.coin(b); if (s.phase !== 'pick' || !free(i)) return; s.c[i] = fresh; this.saw.clear(); await this.save(); this.all({ t: 'swap', i, was, c: { ...s.c[i], p: s.c[i].t } });
   }
 
   /* ---------- which coins, and how far along each one is ---------- */
   async find() { if (this.finding || this.next) return; if (Date.now() < (this.findAt || 0)) return; this.finding = true; try { this.next = await this.six(this.s.phase === 'load'); this.nextAt = Date.now(); this.fails = 0; delete this.err.find } catch (e) { this.fails = (this.fails || 0) + 1; this.findAt = Date.now() + Math.min(this.fails * 3e3, 3e4); this.err.find = String(e?.message || e).slice(0, 160) } this.finding = false }
   async curves(keys) {
+    if (this.env.RPC_URL && keys.length <= 6) return this.chain(keys);
     const out = {}, jobs = []; for (let i = 0; i < keys.length; i += 40) jobs.push(keys.slice(i, i + 40));
-    const got = await Promise.allSettled(jobs.map(async (k, n) => {
-      const r = await fetch(JUP + 'assets/search?query=' + (n ? k : [...k, SOL]).join(','), { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(7000) }); if (!r.ok) { r.body?.cancel(); throw Error('jupiter ' + r.status) }
-      for (const a of await r.json()) {
-        if (a.id === SOL) { if (a.usdPrice > 5 && a.usdPrice < 5000) this.usd = +a.usdPrice.toFixed(2); continue }
-        const done = !!(a.graduatedAt || a.graduatedPool) || a.bondingCurve >= 99.99; if (!done && typeof a.bondingCurve !== 'number') continue;
-        const p = done ? 100 : cl(a.bondingCurve, 0, 99.9), left = 1073 - 7.931 * p, sol = 30 * 1073 / left - 30, t = a.stats5m || {};
-        out[a.id] = { done, p, sol, mc: (30 + sol) / left * 1e3, ok: a.launchpad === 'pump.fun' && !a.isMayhem && MINT.test(a.id), sym: String(a.symbol || ''), name: String(a.name || ''), at: Date.parse(a.firstPool?.createdAt || a.createdAt) || 0, tx: (t.numBuys || 0) + (t.numSells || 0), vol: (t.buyVolume || 0) + (t.sellVolume || 0), ch: t.priceChange || 0, up: Date.parse(a.updatedAt) || 0 };
+    const from = async (k, n) => { const url = JUP[n] + [...k, SOL].join(','), r = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('jupiter ' + (n + 1) + ' ' + r.status) } return [await r.json(), n] };
+    const got = await Promise.allSettled(jobs.map(async k => {
+      // whichever address turned us away last goes second for a while
+      const a = Date.now() < this.jupWait ? 1 : 0; let L, n; try { [L, n] = await from(k, a) } catch (e) { if (!a) this.jupWait = Date.now() + 6e4; else this.jupWait = 0;[L, n] = await from(k, 1 - a) }
+      const usd = L.find(a => a.id === SOL)?.usdPrice; if (usd > 5 && usd < 5000) this.usd = +usd.toFixed(2);
+      for (const a of L) {
+        if (a.id === SOL) continue; let b = a.bondingCurve;
+        // the second address leaves out the progress, but on a curve the price gives it away
+        if (n && typeof b !== 'number' && a.usdPrice > 0 && usd > 5) b = (1073 - Math.sqrt(30 * 1073 / (a.usdPrice / usd * 1e6))) / 7.931;
+        const done = !!(a.graduatedAt || a.graduatedPool) || (!n && b >= 99.99); if (!done && !Number.isFinite(b)) continue;
+        const p = done ? 100 : cl(b, 0, 99.9), left = 1073 - 7.931 * p, sol = 30 * 1073 / left - 30, t = a.stats5m || {};
+        out[a.id] = { done, p, sol, mc: (30 + sol) / left * 1e3, ok: a.launchpad === 'pump.fun' && !a.isMayhem && MINT.test(a.id), sym: String(a.symbol || ''), name: String(a.name || ''), at: Date.parse(a.firstPool?.createdAt || a.createdAt) || 0, tx: (t.numBuys || 0) + (t.numSells || 0), vol: (t.buyVolume || 0) + (t.sellVolume || 0), ch: t.priceChange || 0 };
       }
     })); if (keys.length && got.every(g => g.status === 'rejected')) throw got[0].reason; return out;
   }
+  async chain(mints) {
+    const K = await Promise.all(mints.map(m => this.s.c.find(c => c.mint === m)?.key || curveOf(m))), out = {};
+    const r = await fetch(this.env.RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [K, { encoding: 'base64', commitment: 'confirmed' }] }), signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('solana ' + r.status) } const j = await r.json(); if (!j.result) throw Error('solana ' + (j.error?.message || ''));
+    j.result.value.forEach((v, n) => { if (!v || v.owner !== PUMP) return; const b = Uint8Array.from(atob(v.data[0]), c => c.charCodeAt(0)); if (b.length < 49) return; const d = new DataView(b.buffer), u = o => Number(d.getBigUint64(o, true)), done = b[48] === 1; out[mints[n]] = { done, p: done ? 100 : cl((1 - u(24) / 7.931e14) * 100, 0, 99.9), sol: u(32) / 1e9, mc: u(8) ? u(16) / u(8) * 1e6 : 0, ok: true } }); return out;
+  }
   async six(first, bench) {
     const old = Date.now() - 240e3; for (const [k, t] of this.seen) if (t < old) this.seen.delete(k);
-    try { const r = await fetch(JUP + 'pools/gems', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ recent: { timeframe: '5m' }, aboutToGraduate: { timeframe: '5m' } }), signal: AbortSignal.timeout(8000) }); if (!r.ok) { r.body?.cancel(); throw Error('jupiter lists ' + r.status) } for (const g of Object.values(await r.json())) for (const p of g.pools || []) if (p.bondingCurve > 15 && p.bondingCurve < 90 && MINT.test(p.baseAsset?.id)) this.seen.set(p.baseAsset.id, Date.now()); delete this.err.lists } catch (e) { this.err.lists = String(e?.message || e).slice(0, 120) }
     const ids = [...this.seen.keys()].slice(-240); if (ids.length < 6) throw Error('waiting for tips, have ' + ids.length);
     const A = await this.curves(ids); let L = ids.filter(k => { const q = A[k]; return q && !q.done && q.ok && q.p >= 2 && q.p <= TOP && tick6(q.sym).length > 1 && !BAD.test(q.sym + ' ' + q.name) }); this.err.pool = ids.length + ' tips, ' + L.length + ' fit'; if (!L.length) throw Error('none fit'); const t0 = Date.now(); await nap(first ? 5000 : 11000); const B = await this.curves(L), now = Date.now(), span = (now - t0) / 1e3;
     L = L.map(k => { const q = B[k], a = A[k]; if (!q || q.done || q.p > TOP || q.p < 2) return null; const c = { ...q, key: k, mint: k, age: (now - q.at) / 6e4, d: (q.sol - a.sol) * 10 / span }; c.moving = Math.abs(c.d) >= BAR.sol || (c.tx >= BAR.tx && c.vol >= BAR.vol && c.ch > -40); c.heat = cl(c.d, -3, 8) * 7 + Math.min(Math.abs(c.d), 6) * 4 + Math.min(c.vol / 150, 40) + Math.min(c.tx / 12, 20) + cl(c.ch, -40, 60) * .25; return c }).filter(Boolean);
