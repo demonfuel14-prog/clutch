@@ -5,7 +5,7 @@
 const FULL = 600e3, LOCK = 300e3, REST = 16e3, TICK = 4e3, PER_IP = 4, SOCKETS_PER_IP = 25;
 const SWAP = { still: 75e3, least: 45e3, fell: .55, floor: 25 }, LOW = 30, TOP = 72, BAR = { tx: 20, vol: 500, sol: .15 };
 // Solana's free readers turn Cloudflare away, so progress comes from Jupiter (two addresses), backed up by what a few
-// visitors' browsers read from Solana themselves. With a secret named RPC_URL (a Solana address with its own key) it reads the chain directly
+// visitors' browsers read from Solana themselves. With a secret named HELIUS_KEY it reads the chain directly, and nobody's browser is asked
 const JUP = ['https://datapi.jup.ag/v1/assets/search?query=', 'https://lite-api.jup.ag/tokens/v2/search?query='], SOL = 'So11111111111111111111111111111111111111112', MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const BAD = /n[i1]gg|f[a4]gg|k[i1]ke|r[a4]pe|r[e3]t[a4]rd|h[i1]tl|n[a4]zi|p[o0]rn|hent|c[u]nt|puss|d[i1]ck|c[o0]ck|cum|tits|jeet|pedo|epst|s[e3]x|sh[i1]t|fuck/i;
 const TAKEN = /clutch|admin|offic|support|moderat|payout|winner/i;
@@ -60,7 +60,7 @@ export class Beach {
   all(m) { const t = JSON.stringify(m); for (const w of this.socks()) try { w.send(t) } catch { } }
 
   async fetch(req) {
-    if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, trouble: this.err });
+    if (new URL(req.url).pathname === '/health') return Response.json({ round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, trouble: this.err });
     const ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16);
     if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
     // the beach was empty for a while: start clean instead of showing an old result
@@ -150,9 +150,9 @@ export class Beach {
   }
   async read() {
     const s = this.s, now = Date.now(), far = now - this.jupAt; let S = null; const seen = this.told();
-    if (seen && far < 11e3) S = seen;
-    else { try { S = await this.curves(s.c.map(c => c.mint)); this.jupAt = Date.now(); delete this.err.read } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); S = seen } }
-    this.look(); if (!S) return;
+    if (seen && far < 11e3 && !this.env.HELIUS_KEY) S = seen;
+    else { try { S = await this.curves(s.c.map(c => c.mint)); this.jupAt = Date.now(); delete this.err.read } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); if (!this.env.HELIUS_KEY) S = seen } }
+    if (!this.env.HELIUS_KEY) this.look(); if (!S) return;
     const gap = Date.now() - (this.lastRead || s.c[0]?.stir || 0), fin = s.c.filter(c => S[c.mint]?.done && !c.done); if (gap > 25e3 && fin.length > 1) { this.muddle = true; return }
     // two in the same look: the one that was further along got there first
     fin.sort((a, b) => b.t - a.t).forEach((c, k) => { c.done = Date.now() + k; c.t = 100 });
@@ -190,7 +190,7 @@ export class Beach {
   /* ---------- which coins, and how far along each one is ---------- */
   async find() { if (this.finding || this.next) return; if (Date.now() < (this.findAt || 0)) return; this.finding = true; try { this.next = await this.six(this.s.phase === 'load'); this.nextAt = Date.now(); this.fails = 0; delete this.err.find } catch (e) { this.fails = (this.fails || 0) + 1; this.findAt = Date.now() + Math.min(this.fails * 3e3, 3e4); this.err.find = String(e?.message || e).slice(0, 160) } this.finding = false }
   async curves(keys) {
-    if (this.env.RPC_URL && keys.length <= 6) return this.chain(keys);
+    if (this.env.HELIUS_KEY && keys.length <= 6) try { const o = await this.chain(keys); if (Object.keys(o).length) { this.src = 'solana'; return o } } catch (e) { this.err.chain = String(e?.message || e).replace(/api-key=[^&\s]+/g, 'api-key=***').slice(0, 120) } this.src = 'jupiter';
     const out = {}, jobs = []; for (let i = 0; i < keys.length; i += 40) jobs.push(keys.slice(i, i + 40));
     const from = async (k, n) => { const url = JUP[n] + [...k, SOL].join(','), r = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('jupiter ' + (n + 1) + ' ' + r.status) } return [await r.json(), n] };
     const got = await Promise.allSettled(jobs.map(async k => {
@@ -209,7 +209,7 @@ export class Beach {
   }
   async chain(mints) {
     const K = await Promise.all(mints.map(m => this.s.c.find(c => c.mint === m)?.key || curveOf(m))), out = {};
-    const r = await fetch(this.env.RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [K, { encoding: 'base64', commitment: 'confirmed' }] }), signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('solana ' + r.status) } const j = await r.json(); if (!j.result) throw Error('solana ' + (j.error?.message || ''));
+    const r = await fetch('https://mainnet.helius-rpc.com/?api-key=' + encodeURIComponent(this.env.HELIUS_KEY.trim()), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [K, { encoding: 'base64', commitment: 'confirmed' }] }), signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('solana ' + r.status) } const j = await r.json(); delete this.err.chain; if (!j.result) throw Error('solana ' + (j.error?.message || ''));
     j.result.value.forEach((v, n) => { if (!v || v.owner !== PUMP) return; const b = Uint8Array.from(atob(v.data[0]), c => c.charCodeAt(0)); if (b.length < 49) return; const d = new DataView(b.buffer), u = o => Number(d.getBigUint64(o, true)), done = b[48] === 1; out[mints[n]] = { done, p: done ? 100 : cl((1 - u(24) / 7.931e14) * 100, 0, 99.9), sol: u(32) / 1e9, mc: u(8) ? u(16) / u(8) * 1e6 : 0, ok: true } }); return out;
   }
   async six(first, bench) {
