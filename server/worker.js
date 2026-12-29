@@ -47,16 +47,22 @@ export class Beach {
     ctx.blockConcurrencyWhile(async () => {
       const q = ctx.storage.sql;
       q.exec('CREATE TABLE IF NOT EXISTS players(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, pts INTEGER DEFAULT 0, n INTEGER DEFAULT 0, won INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, best INTEGER DEFAULT 0, seen INTEGER)');
-      q.exec('CREATE INDEX IF NOT EXISTS by_pts ON players(pts DESC)');
       q.exec('CREATE TABLE IF NOT EXISTS picks(round INTEGER, id TEXT, i INTEGER, p REAL, ip TEXT, won INTEGER, pts INTEGER, PRIMARY KEY(round, id))');
       q.exec('CREATE TABLE IF NOT EXISTS rounds(round INTEGER PRIMARY KEY, mint TEXT, name TEXT, mig INTEGER, at INTEGER)');
       for (const [t, c] of [['players', 'born INTEGER'], ['players', 'home TEXT'], ['players', 'dev TEXT'], ['picks', 'dev TEXT'], ['picks', 'flag TEXT'], ['picks', 'net TEXT']]) try { q.exec('ALTER TABLE ' + t + ' ADD COLUMN ' + c) } catch { }
-      q.exec('CREATE INDEX IF NOT EXISTS by_home ON players(home, born)'); q.exec('CREATE INDEX IF NOT EXISTS by_dev ON players(dev)');
+      q.exec('CREATE INDEX IF NOT EXISTS by_home ON players(home, born)'); 
+      // one row per round holds everybody's picks. The free plan allows 100,000 saved rows a day, so rows are precious
+      q.exec('CREATE TABLE IF NOT EXISTS books(round INTEGER PRIMARY KEY, picks TEXT, won TEXT)'); q.exec('DROP INDEX IF EXISTS by_pts'); q.exec('DROP INDEX IF EXISTS by_dev');
       this.bank = new Bank(this);
       // test players, cleared once at the owner's request before launch
       if (!await ctx.storage.get('wipe1')) { for (const n of ['Tidal Flipper 49', 'Speedy Flipper 97', 'Zippy Loggerhead 62']) for (const p of q.exec('SELECT id FROM players WHERE name=?', n).toArray()) { q.exec('DELETE FROM picks WHERE id=?', p.id); q.exec('DELETE FROM players WHERE id=?', p.id) } await ctx.storage.put('wipe1', 1) }
       this.s = await ctx.storage.get('s') || { round: 0, phase: 'load', end: 0, next: 0, c: [], res: null };
+      // the board and this round's picks live in memory, and are read back only when the server starts
+      this.U = new Map(); for (const p of q.exec('SELECT id, name, pts, n, won, streak, best FROM players WHERE pts>0').toArray()) this.U.set(p.id, p); this.lag = new Set(); this.lagAt = Date.now(); this.sortBoard();
+      const book = q.exec('SELECT picks, won FROM books WHERE round=?', this.s.round).toArray()[0]; this.P = new Map(book && !book.won ? JSON.parse(book.picks) : []); this.dirty = false;
       this.salt = await ctx.storage.get('salt'); if (!this.salt) { this.salt = crypto.randomUUID(); await ctx.storage.put('salt', this.salt) }
+      // started again while people are watching: pick the race straight back up
+      if (ctx.getWebSockets().length) await this.wake(300);
     });
   }
   rows(q, ...a) { return this.ctx.storage.sql.exec(q, ...a).toArray() }
@@ -69,25 +75,35 @@ export class Beach {
     if (new URL(req.url).pathname === '/health') { if (this.bank.busy()) await this.wake(50); const pot = this.env.POT_KEY ? await potWallet(this.env.POT_KEY) : null; return Response.json({ pot: pot && (pot.ok ? pot.address.slice(0, 4) + '…' + pot.address.slice(-4) : pot.why), round: this.s.round, phase: this.s.phase, coins: this.s.c.map(c => c.n + ' ' + c.t.toFixed(1)), watching: this.socks().length, lastRead: this.lastRead, source: this.src, key: !!this.env.HELIUS_KEY, trouble: this.err, bank: { ...this.bank.health(), fees: this.bank.feeNote || undefined } }); }
     const net = decodeURIComponent(req.headers.get('x-net') || ''), rented = RENTED.test(net) ? 1 : 0, ip = (await hex(this.salt + home(req.headers.get('CF-Connecting-IP') || '?'))).slice(0, 16), nt = rented ? (await hex(this.salt + 'net' + (req.headers.get('x-asn') || net))).slice(0, 16) : null;
     const ua = String(req.headers.get('User-Agent') || '').slice(0, 300);
-    if (this.socks().filter(w => w.deserializeAttachment()?.ip === ip).length >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 });
+    if ((this.ips?.get(ip) || 0) >= SOCKETS_PER_IP || !this.ips) this.countIps(); if ((this.ips.get(ip) || 0) >= SOCKETS_PER_IP) return new Response('Too many tabs.', { status: 429 }); this.ips.set(ip, (this.ips.get(ip) || 0) + 1);
     // the beach was empty for a while: start clean instead of showing an old result
     if (this.s.phase === 'over' && Date.now() > this.s.next + 20e3) { this.s.phase = 'load'; this.s.c = []; this.s.res = null; this.findAt = 0; await this.save() }
     const pair = new WebSocketPair(), mine = pair[1]; this.ctx.acceptWebSocket(mine); mine.serializeAttachment({ ip, nt, ua: (await hex(ua)).slice(0, 12), same: /iPhone|iPad/.test(ua) ? 2 : 1 });
     this.tell(mine, this.view()); await this.wake(50);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
-  async wake(ms) { const at = await this.ctx.storage.getAlarm(); if (at == null || at > Date.now() + ms) await this.ctx.storage.setAlarm(Date.now() + ms) }
+  /* the clock ticks in memory, because every alarm set is a saved row. One alarm every half minute is kept as a safety net, in case the server is moved */
+  async wake(ms) { const at = Date.now() + ms; if (this.due == null || this.due > at) { clearTimeout(this.timer); this.due = at; this.timer = setTimeout(() => this.loop(), ms) } if (!(this.net > Date.now())) { this.net = Date.now() + 30e3; await this.ctx.storage.setAlarm(this.net) } }
+  async loop() { this.due = null; if (this.ticking) { this.again = true; return } this.ticking = true; try { await this.step() } catch (e) { this.err.step = String(e?.message || e).slice(0, 160); this.again = true } this.ticking = false; if (this.again) { this.again = false; if (this.due == null) await this.wake(1000) } }
+  async alarm() { this.net = 0; if (this.due == null && !this.ticking) await this.loop(); else { this.net = Date.now() + 30e3; await this.ctx.storage.setAlarm(this.net) } }
 
   view() { const s = this.s; return { t: 'round', now: Date.now(), round: s.round, phase: s.phase, end: s.end, next: s.next, res: s.res, usd: this.usd, bank: this.bank.view(), feed: this.bank.feed(), on: this.socks().length, who: this.who(), c: s.c.map(({ mint, key, n, t, p0, sol, mc, fresh, done }) => ({ mint, key, n, p: t, p0, sol, mc, fresh, done: !!done })), top: this.top() } }
-  who() { const o = [0, 0, 0, 0, 0, 0]; if (this.s.phase === 'load') return o; for (const r of this.rows('SELECT i, COUNT(*) k FROM picks WHERE round=? GROUP BY i', this.s.round)) o[r.i] = r.k; return o }
-  top() { return this.rows('SELECT name, pts, won, n FROM players WHERE pts>0 ORDER BY pts DESC, n ASC LIMIT 10') }
+  who() { const o = [0, 0, 0, 0, 0, 0]; if (this.s.phase !== 'load') for (const k of this.P.values()) o[k.i]++; return o }
+  sortBoard() { const L = [...this.U.values()].filter(p => p.pts > 0).sort((a, b) => b.pts - a.pts || a.n - b.n); this.scores = L.map(p => p.pts); this.best = L.slice(0, 10).map(({ name, pts, won, n }) => ({ name, pts, won, n })) }
+  top() { return this.best }
+  user(id) { let u = this.U.get(id); if (!u) { u = this.rows('SELECT id, name, pts, n, won, streak, best FROM players WHERE id=?', id)[0]; if (u) this.U.set(id, u) } return u }
+  // what has changed since the last look is saved in one row
+  keepPicks() { if (!this.dirty) return; this.dirty = false; this.rows('INSERT INTO books(round,picks) VALUES(?,?) ON CONFLICT(round) DO UPDATE SET picks=excluded.picks', this.s.round, JSON.stringify([...this.P])) }
+  // players who were wrong only had their count of games go up, so those are saved together now and then
+  keepLag(all) { if (!this.lag.size || (!all && Date.now() - this.lagAt < 30 * 60e3)) return; this.lagAt = Date.now(); for (const id of this.lag) { const u = this.U.get(id); if (u) this.rows('UPDATE players SET n=?, streak=? WHERE id=?', u.n, u.streak, id) } this.lag.clear() }
+  winners(round) { const b = this.rows('SELECT won FROM books WHERE round=?', round)[0]; return b?.won ? JSON.parse(b.won).map(([id, pts]) => ({ id, pts })) : [] }
   you(id) {
-    const r = this.rows('SELECT name, pts, n, won, streak, best FROM players WHERE id=?', id)[0] || { name: nick(id), pts: 0, n: 0, won: 0, streak: 0, best: 0 };
-    r.rank = r.pts ? this.rows('SELECT COUNT(*) k FROM players WHERE pts>?', r.pts)[0].k + 1 : 0;
-    const k = this.rows('SELECT i, p FROM picks WHERE round=? AND id=?', this.s.round, id)[0]; r.pick = k ? k.i : null; r.pickP = k ? k.p : 0; r.wins = this.bank.on ? this.bank.mine(id) : []; return r;
+    const u = this.user(id), r = u ? { name: u.name, pts: u.pts, n: u.n, won: u.won, streak: u.streak, best: u.best } : { name: nick(id), pts: 0, n: 0, won: 0, streak: 0, best: 0 };
+    let lo = 0, hi = this.scores.length; while (lo < hi) { const m = lo + hi >> 1; if (this.scores[m] > r.pts) lo = m + 1; else hi = m } r.rank = r.pts ? lo + 1 : 0;
+    const k = this.P.get(id); r.pick = k && this.s.phase !== 'load' ? k.i : null; r.pickP = k ? k.p : 0; r.wins = u && this.bank.on ? this.bank.mine(id) : []; return r;
   }
   // returns why not, when this player can't be made
-  player(a) { const id = a.id, now = Date.now(); if (this.rows('SELECT 1 FROM players WHERE id=?', id).length) return; if (this.rows('SELECT COUNT(*) k FROM players WHERE home=? AND born>?', a.ip, now - 864e5)[0].k >= NEW_PER_HOME) return 'Too many new players from this connection today'; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen,born,home,dev) VALUES(?,?,?,?,?,?)', id, name, now, now, a.ip, a.dev) }
+  player(a) { const id = a.id, now = Date.now(); if (this.user(id)) return; if (this.rows('SELECT COUNT(*) k FROM players WHERE home=? AND born>?', a.ip, now - 864e5)[0].k >= NEW_PER_HOME) return 'Too many new players from this connection today'; let name = nick(id); for (let k = 0; this.rows('SELECT 1 FROM players WHERE name=?', name).length; k++) name = nick(id).replace(/\d+$/, '') + (100 + (parseInt(id.slice(8, 14), 16) + k * 7) % 9900); this.rows('INSERT INTO players(id,name,seen,born,home,dev) VALUES(?,?,?,?,?,?)', id, name, now, now, a.ip, a.dev) }
 
   async webSocketMessage(w, raw) {
     if (typeof raw !== 'string' || raw.length > 4200) return w.close(1008, 'too big');
@@ -112,15 +128,15 @@ export class Beach {
   pick(w, a, i, round) {
     const s = this.s, no = why => this.tell(w, { t: 'no', why, ...this.you(a.id) });
     if (round !== s.round || s.phase !== 'pick' || Date.now() >= s.end - FULL + LOCK) return no('Picks are locked');
-    if (i === null) { this.rows('DELETE FROM picks WHERE round=? AND id=?', s.round, a.id); return this.tell(w, { t: 'you', ...this.you(a.id) }) }
+    if (i === null) { if (this.P.delete(a.id)) this.dirty = true; return this.tell(w, { t: 'you', ...this.you(a.id) }) }
     const c = Number.isInteger(i) && s.c[i]; if (!c || c.done) return no('That one is gone');
     if (Date.now() - this.lastRead > 20e3) return no('Catching up with the coins');
-    const others = this.rows('SELECT ip, dev FROM picks WHERE round=? AND id<>? AND (ip=? OR dev=?)', s.round, a.id, a.ip, a.dev);
+    const others = [], rent = []; for (const [id, k] of this.P) if (id !== a.id) { if (k.ip === a.ip || k.dev === a.dev) others.push(k); if (a.nt && k.net === a.nt) rent.push(k) }
     if (others.filter(o => o.dev === a.dev).length >= a.same) return no('This device already has a turtle in this race');
     if (others.length >= PER_HOME) return no('Your connection already has ' + PER_HOME + ' turtles in this race');
-    if (a.nt && this.rows('SELECT COUNT(*) k FROM picks WHERE round=? AND net=? AND id<>?', s.round, a.nt, a.id)[0].k >= PER_RENTED) return no('Too many turtles from this VPN. Try without it');
+    if (rent.length >= PER_RENTED) return no('Too many turtles from this VPN. Try without it');
     const why = this.player(a); if (why) return no(why);
-    this.rows('INSERT INTO picks(round,id,i,p,ip,dev,flag,net) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(round,id) DO UPDATE SET i=excluded.i, p=excluded.p', s.round, a.id, i, c.t, a.ip, a.dev, a.nt ? 'rented' : null, a.nt);
+    this.P.set(a.id, { i, p: Math.round(c.t * 1000) / 1000, ip: a.ip, dev: a.dev, net: a.nt || undefined }); this.dirty = true;
     this.tell(w, { t: 'you', ...this.you(a.id) });
   }
   name(w, a, v) {
@@ -128,32 +144,33 @@ export class Beach {
     if (!/^[A-Za-z0-9 _-]{3,16}$/.test(v) || flat.length < 3) return no('Use 3 to 16 letters or numbers');
     if (BAD.test(v) || BAD.test(flat) || TAKEN.test(flat)) return no('Pick a different name');
     if (this.rows('SELECT 1 FROM players WHERE name=? AND id<>?', v, a.id).length) return no('Someone has that name');
-    const nope = this.player(a); if (nope) return no(nope); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
+    const nope = this.player(a); if (nope) return no(nope); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.user(a.id).name = v; this.sortBoard(); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
   }
   async claim(w, a, m) { const why = await this.bank.claim(a.id, m.round, m.address); this.tell(w, { t: 'claim', ok: !why, why, round: m.round }); if (!why) this.tell(w, { t: 'you', ...this.you(a.id) }) }
   // the bank calls these when a round has been shared out, and when a payment has landed
   each(id, f) { for (const w of this.socks()) if (w.deserializeAttachment()?.id === id) f(w) }
   settled(round, ids) { for (const id of ids) this.each(id, w => this.tell(w, { t: 'you', settled: round, ...this.you(id) })) }
   paid(id) { this.each(id, w => this.tell(w, { t: 'you', paid: true, ...this.you(id) })); this.all({ t: 'feed', now: Date.now(), feed: this.bank.feed() }) }
-  webSocketClose(w, code) { try { w.close(code === 1005 || code === 1006 ? 1000 : code) } catch { } }
+  countIps() { this.ips = new Map(); for (const w of this.socks()) { const ip = w.deserializeAttachment()?.ip; this.ips.set(ip, (this.ips.get(ip) || 0) + 1) } }
+  webSocketClose(w, code) { const ip = w.deserializeAttachment()?.ip, k = this.ips?.get(ip); if (k > 1) this.ips.set(ip, k - 1); else this.ips?.delete(ip); try { w.close(code === 1005 || code === 1006 ? 1000 : code) } catch { } }
   webSocketError() { }
 
   /* ---------- the clock: runs every few seconds while anyone is watching, and sleeps when nobody is ---------- */
-  async alarm() {
+  async step() {
     try { await this.turn() } catch (e) { this.err.turn = String(e?.message || e).slice(0, 160) }
     await this.bank.turn();
     const s = this.s, on = this.socks().length, now = Date.now(), busy = this.bank.busy(); let ms = TICK;
     if (!on) { if (s.phase === 'pick' || s.phase === 'run') { if (!this.who().some(Boolean)) { s.phase = 'load'; s.c = []; this.next = null; await this.save(); if (!busy) return; ms = 5e3 } else ms = busy ? 5e3 : 15e3 } else if (busy) ms = 5e3; else return }
     else if (s.phase === 'load') ms = 1500; else if (s.phase === 'over') ms = this.next ? cl(s.next - now, 200, TICK) : 1500;
     if (s.phase === 'pick') ms = Math.min(ms, Math.max(200, s.end - FULL + LOCK - now)); if (s.phase === 'run' && s.end > now) ms = Math.min(ms, Math.max(200, s.end - now));
-    await this.ctx.storage.setAlarm(now + ms);
+    this.keepPicks(); this.keepLag(!on); await this.wake(ms);
   }
   async turn() {
     const s = this.s, now = Date.now();
     if (s.phase === 'load' || s.phase === 'over') { if (this.next && now - this.nextAt > 45e3) this.next = null; if (!this.next) { this.ask(); this.find() } if (this.next && (s.phase === 'load' || now >= s.next)) await this.begin(); return }
     await this.read(); if (s.phase === 'over') return;
     const left = s.end - Date.now();
-    if (s.phase === 'pick' && left <= FULL - LOCK) { s.phase = 'run'; await this.save(); this.all({ t: 'lock' }) }
+    if (s.phase === 'pick' && left <= FULL - LOCK) { this.keepPicks(); s.phase = 'run'; await this.save(); this.all({ t: 'lock' }) }
     const done = s.c.map((c, i) => [c, i]).filter(x => x[0].done).sort((a, b) => a[0].done - b[0].done)[0];
     if (this.muddle) { this.muddle = false; return this.finish(null) }
     if (done) return this.finish(done[1], true);
@@ -181,19 +198,25 @@ export class Beach {
   async begin() {
     const all = this.next, s = this.s; this.next = null; let S; try { S = await this.curves(all.map(c => c.key)) } catch (e) { this.err.read = String(e?.message || e).slice(0, 160); return }
     const good = c => { const q = S[c.key]; if (!q || q.done || q.p > TOP + 3 || q.p < c.p * .7 || q.p < 20) return false; c.p = q.p; c.sol = q.sol; c.mc = q.mc; return true }, spare = all.slice(6).filter(good), six = all.slice(0, 6).map(c => good(c) ? c : spare.shift()); if (six.some(c => !c)) return;
-    const now = Date.now(); Object.assign(s, { round: s.round + 1, phase: 'pick', end: now + FULL, next: 0, res: null, c: await Promise.all(six.map(c => this.coin(c))) }); this.saw.clear(); this.lastRead = now; this.bench = []; this.benchAt = now - 34e3; await this.save(); this.all(this.view());
-    this.rows('DELETE FROM picks WHERE round<?', s.round - 600);
+    const now = Date.now(); Object.assign(s, { round: s.round + 1, phase: 'pick', end: now + FULL, next: 0, res: null, c: await Promise.all(six.map(c => this.coin(c))) }); this.saw.clear(); this.P = new Map(); this.dirty = false; this.lastRead = now; this.bench = []; this.benchAt = now - 34e3; await this.save(); this.all(this.view());
+    if (s.round % 50 === 0) this.rows('DELETE FROM books WHERE round<?', s.round - 300);
   }
   async coin(c) { return { mint: c.mint, key: await curveOf(c.mint), n: c.n, t: c.p, p0: c.p, sol: c.sol, mc: c.mc, fresh: c.fresh, stir: Date.now(), done: 0 } }
   async finish(i, mig) {
     const s = this.s, c = s.c[i]; s.phase = 'over'; s.next = Date.now() + REST; s.res = i == null ? { dud: true } : { i, mig: !!mig }; const hit = {};
     // scores and "this round is over" are written together, so a restart can never pay the same round twice
-    this.ctx.storage.transactionSync(() => {
-      if (i == null) { this.rows('DELETE FROM picks WHERE round=?', s.round); return }
-      this.rows('INSERT OR REPLACE INTO rounds VALUES(?,?,?,?,?)', s.round, c.mint, c.n, mig ? 1 : 0, Date.now());
-      for (const k of this.rows('SELECT id, i, p FROM picks WHERE round=? AND won IS NULL', s.round)) { const won = k.i === i ? 1 : 0, pts = won ? worth(k.p) : 0; this.rows('UPDATE picks SET won=?, pts=? WHERE round=? AND id=?', won, pts, s.round, k.id); this.rows('UPDATE players SET n=n+1, won=won+?, pts=pts+?, best=MAX(best, (streak+1)*?), streak=(streak+1)*?, seen=? WHERE id=?', won, pts, won, won, Date.now(), k.id); hit[k.id] = 1 }
-      this.bank.roundOver(s.round, mig);
-    });
+    if (i != null && !this.rows('SELECT 1 FROM books WHERE round=? AND won IS NOT NULL', s.round).length) {
+      const won = [], after = []; for (const [id, k] of this.P) { const u = this.user(id); if (!u) continue; hit[id] = 1; const w = k.i === i, pts = w ? worth(k.p) : 0, v = { ...u, n: u.n + 1, won: u.won + (w ? 1 : 0), pts: u.pts + pts, streak: w ? u.streak + 1 : 0 }; v.best = Math.max(v.best, v.streak); after.push(v); if (w) won.push([id, pts]) }
+      const right = new Set(won.map(x => x[0]));
+      this.ctx.storage.transactionSync(() => {
+        this.rows('INSERT OR REPLACE INTO rounds VALUES(?,?,?,?,?)', s.round, c.mint, c.n, mig ? 1 : 0, Date.now());
+        this.rows('INSERT INTO books(round,picks,won) VALUES(?,?,?) ON CONFLICT(round) DO UPDATE SET picks=excluded.picks, won=excluded.won', s.round, '[]', JSON.stringify(won));
+        for (const v of after) if (right.has(v.id)) this.rows('UPDATE players SET n=?, won=?, pts=?, best=?, streak=?, seen=? WHERE id=?', v.n, v.won, v.pts, v.best, v.streak, Date.now(), v.id);
+        this.bank.roundOver(s.round, mig);
+      });
+      // memory follows only once the save has gone through
+      this.dirty = false; for (const v of after) { this.U.set(v.id, v); if (right.has(v.id)) this.lag.delete(v.id); else this.lag.add(v.id) } this.sortBoard();
+    } else if (i == null) { this.P = new Map(); this.dirty = false; this.rows('DELETE FROM books WHERE round=?', s.round) }
     await this.save(); const top = this.top();
     for (const w of this.socks()) { const id = w.deserializeAttachment()?.id; this.tell(w, { t: 'over', now: Date.now(), next: s.next, res: s.res, p: s.c.map(c => c.t), who: this.lastWho ||= this.who(), top, you: id ? this.you(id) : null }) } this.lastWho = null; this.find();
   }
@@ -229,9 +252,10 @@ export class Beach {
     })); if (keys.length && got.every(g => g.status === 'rejected')) throw got[0].reason; return out;
   }
   async chain(mints) {
-    const K = await Promise.all(mints.map(m => this.s.c.find(c => c.mint === m)?.key || curveOf(m))), out = {};
-    const r = await fetch('https://mainnet.helius-rpc.com/?api-key=' + encodeURIComponent(this.env.HELIUS_KEY.trim()), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [K, { encoding: 'base64', commitment: 'confirmed' }] }), signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('solana ' + r.status) } const j = await r.json(); delete this.err.chain; if (!j.result) throw Error('solana ' + (j.error?.message || ''));
-    j.result.value.forEach((v, n) => { if (!v || v.owner !== PUMP) return; const b = Uint8Array.from(atob(v.data[0]), c => c.charCodeAt(0)); if (b.length < 49) return; const d = new DataView(b.buffer), u = o => Number(d.getBigUint64(o, true)), done = b[48] === 1; out[mints[n]] = { done, p: done ? 100 : cl((1 - u(24) / 7.931e14) * 100, 0, 99.9), sol: u(32) / 1e9, mc: u(8) ? u(16) / u(8) * 1e6 : 0, ok: true } }); return out;
+    const K = await Promise.all(mints.map(m => this.s.c.find(c => c.mint === m)?.key || curveOf(m))), out = {}, X = await this.bank.wanted().catch(() => []);
+    const r = await fetch('https://mainnet.helius-rpc.com/?api-key=' + encodeURIComponent(this.env.HELIUS_KEY.trim()), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [[...K, ...X], { encoding: 'base64', commitment: 'confirmed' }] }), signal: AbortSignal.timeout(6000) }); if (!r.ok) { r.body?.cancel(); throw Error('solana ' + r.status) } const j = await r.json(); delete this.err.chain; if (!j.result) throw Error('solana ' + (j.error?.message || ''));
+    if (X.length) await this.bank.took(j.result.value.slice(K.length), j.result.context?.slot || 0).catch(e => { this.err.fees = String(e?.message || e).slice(0, 100) });
+    j.result.value.slice(0, K.length).forEach((v, n) => { if (!v || v.owner !== PUMP) return; const b = Uint8Array.from(atob(v.data[0]), c => c.charCodeAt(0)); if (b.length < 49) return; const d = new DataView(b.buffer), u = o => Number(d.getBigUint64(o, true)), done = b[48] === 1; out[mints[n]] = { done, p: done ? 100 : cl((1 - u(24) / 7.931e14) * 100, 0, 99.9), sol: u(32) / 1e9, mc: u(8) ? u(16) / u(8) * 1e6 : 0, ok: true } }); return out;
   }
   async six(first, bench) {
     const old = Date.now() - 240e3; for (const [k, t] of this.seen) if (t < old) this.seen.delete(k);
