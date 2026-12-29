@@ -28,6 +28,11 @@ export default {
       return beach.fetch(req);
     }
     if (u.pathname === '/health') return beach.fetch(req);
+    if (u.pathname === '/probe') {
+      const rpc = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [['So11111111111111111111111111111111111111112'], { encoding: 'base64' }] }) };
+      const L = [['https://solana-rpc.publicnode.com', rpc], ['https://api.mainnet-beta.solana.com', rpc], ['https://solana.drpc.org', rpc], ['https://solana.api.onfinality.io/public', rpc], ['https://api.dexscreener.com/latest/dex/search?q=pumpfun'], ['https://api.dexscreener.com/token-profiles/latest/v1'], ['https://api.geckoterminal.com/api/v2/networks/solana/dexes/pump-fun/pools?page=1'], ['https://lite-api.jup.ag/tokens/v2/toptrending/5m?limit=100'], ['https://lite-api.jup.ag/tokens/v2/toptraded/5m?limit=100'], ['https://lite-api.jup.ag/tokens/v2/recent'], ['https://datapi.jup.ag/v1/pools/gems', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ aboutToGraduate: { timeframe: '5m' }, recent: { timeframe: '5m' } }) }], ['https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=last_trade_timestamp&order=DESC&includeNsfw=false&complete=false'], ['https://frontend-api-v3.pump.fun/coins/currently-live?limit=20&offset=0&includeNsfw=false'], ['https://advanced-api-v2.pump.fun/coins/list?sortBy=marketCap&limit=50'], ['https://api.dexpaprika.com/networks/solana/dexes/pumpfun/pools?limit=50&order_by=last_price_change_usd_5m']];
+      return Response.json(await Promise.all(L.map(async ([url, o]) => { try { const r = await fetch(url, { ...o, signal: AbortSignal.timeout(8000) }), t = await r.text(); return [url.slice(8, 80), r.status, t.length, t.slice(0, 500)] } catch (e) { return [url.slice(8, 80), String(e).slice(0, 80)] } })));
+    }
     return new Response('Clutch is running. The game is at https://demonfuel14-prog.github.io/clutch/', { status: u.pathname === '/' ? 200 : 404 });
   }
 };
