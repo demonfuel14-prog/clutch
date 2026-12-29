@@ -37,7 +37,7 @@ export default {
       const h = new Headers(req.headers); h.set('x-net', encodeURIComponent(req.cf?.asOrganization || '').slice(0, 200)); h.set('x-asn', String(req.cf?.asn || '')); return beach.fetch(new Request(req, { headers: h }));
     }
     if (u.pathname === '/health') { const r = await beach.fetch(req); return new Response(r.body, { headers: { 'content-type': 'application/json', ...(ok ? { 'access-control-allow-origin': from } : {}) } }) }
-    return new Response('Clutch is running. The game is at https://demonfuel14-prog.github.io/clutch/', { status: u.pathname === '/' ? 200 : 404 });
+    return new Response('Clutch is running. The game is at https://clutchrace.fun/', { status: u.pathname === '/' ? 200 : 404 });
   }
 };
 
