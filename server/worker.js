@@ -17,6 +17,9 @@ const SWAP = { still: 75e3, least: 45e3, fell: .55, floor: 25 }, LOW = 30, TOP =
 // visitors' browsers read from Solana themselves. With a secret named HELIUS_KEY it reads the chain directly, and nobody's browser is asked
 const JUP = ['https://datapi.jup.ag/v1/assets/search?query=', 'https://lite-api.jup.ag/tokens/v2/search?query='], SOL = 'So11111111111111111111111111111111111111112', MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const BAD = /n[i1]gg|f[a4]gg|k[i1]ke|r[a4]pe|r[e3]t[a4]rd|h[i1]tl|n[a4]zi|p[o0]rn|hent|c[u]nt|puss|d[i1]ck|c[o0]ck|cum|tits|jeet|pedo|epst|s[e3]x|sh[i1]t|fuck/i;
+// the same again, harder to get round: spaces, doubled letters, and numbers or signs standing in for letters
+const RUDE = /n+[ie]+g+|nigr|f+a+g|phag+[oe]|fgt|k[iy]ke|ch[iy]nk|gook|spic|coon|wetb|beaner|trann|dyke|homo|jeet|paki|kkk|h[ie]+i?t+l|adolf|nazi|isis|jihad|rap[ei]|molest|pedo|paedo|loli|epst|diddy|retar|autis|suicid|^kys|kys$|f+u+c*k|fuc|fck|phuk|sh[iy]t|sht|cunt|kunt|cnt|twat|bitch|btch|whor|slut|puss|pusi|vagin|dick|dik|dck|cock|cok|kock|penis|pnis|dildo|cum|jizz|semen|tits|tit$|boob|bobs$|nude|naked|porn|prn|hent|xxx|sex|anal|anus|asshol|^ass|ass$|arse|milf|horny|orgy|nut+s|bal+s|blowj|handj|fap|wank/;
+export const rude = s => { const t = String(s).normalize('NFKD').toLowerCase().replace(/[013456789$@!|+]/g, c => ({ 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 6: 'g', 7: 't', 8: 'b', 9: 'g', $: 's', '@': 'a', '!': 'i', '|': 'i', '+': 't' })[c]).replace(/[^a-z]/g, ''); return [t, t.replace(/l/g, 'i'), t.replace(/i/g, 'l'), t.replace(/(.)\1+/g, '$1'), t.replace(/v/g, 'u')].some(x => RUDE.test(x)) };
 const TAKEN = /clutch|admin|offic|support|moderat|payout|winner/i;
 const cl = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), nap = ms => new Promise(r => setTimeout(r, ms));
 const worth = p => Math.max(1, Math.round(100 - p));
@@ -142,7 +145,7 @@ export class Beach {
   name(w, a, v) {
     v = typeof v === 'string' ? v.trim().replace(/ +/g, ' ') : ''; const no = why => this.tell(w, { t: 'badname', why }), flat = v.replace(/[^a-z0-9]/gi, '');
     if (!/^[A-Za-z0-9 _-]{3,16}$/.test(v) || flat.length < 3) return no('Use 3 to 16 letters or numbers');
-    if (BAD.test(v) || BAD.test(flat) || TAKEN.test(flat)) return no('Pick a different name');
+    if (BAD.test(v) || BAD.test(flat) || rude(v) || TAKEN.test(flat)) return no('Pick a different name');
     if (this.rows('SELECT 1 FROM players WHERE name=? AND id<>?', v, a.id).length) return no('Someone has that name');
     const nope = this.player(a); if (nope) return no(nope); this.rows('UPDATE players SET name=? WHERE id=?', v, a.id); this.user(a.id).name = v; this.sortBoard(); this.tell(w, { t: 'you', named: true, ...this.you(a.id) }); this.all({ t: 'top', top: this.top() });
   }
@@ -260,7 +263,7 @@ export class Beach {
   async six(first, bench) {
     const old = Date.now() - 240e3; for (const [k, t] of this.seen) if (t < old) this.seen.delete(k);
     const ids = [...this.seen.keys()].slice(-240); if (ids.length < 6) throw Error('waiting for tips, have ' + ids.length);
-    const A = await this.curves(ids); let L = ids.filter(k => { const q = A[k]; return q && !q.done && q.ok && q.p >= 2 && q.p <= TOP && tick6(q.sym).length > 1 && !BAD.test(q.sym + ' ' + q.name) }); this.err.pool = ids.length + ' tips, ' + L.length + ' fit'; if (!L.length) throw Error('none fit'); const t0 = Date.now(); await nap(first ? 5000 : 11000); const B = await this.curves(L), now = Date.now(), span = (now - t0) / 1e3;
+    const A = await this.curves(ids); let L = ids.filter(k => { const q = A[k]; return q && !q.done && q.ok && q.p >= 2 && q.p <= TOP && tick6(q.sym).length > 1 && !BAD.test(q.sym + ' ' + q.name) && !rude(q.sym) && !rude(q.name) }); this.err.pool = ids.length + ' tips, ' + L.length + ' fit'; if (!L.length) throw Error('none fit'); const t0 = Date.now(); await nap(first ? 5000 : 11000); const B = await this.curves(L), now = Date.now(), span = (now - t0) / 1e3;
     L = L.map(k => { const q = B[k], a = A[k]; if (!q || q.done || q.p > TOP || q.p < 2) return null; const c = { ...q, key: k, mint: k, age: (now - q.at) / 6e4, d: (q.sol - a.sol) * 10 / span }; c.moving = Math.abs(c.d) >= BAR.sol || (c.tx >= BAR.tx && c.vol >= BAR.vol && c.ch > -40); c.heat = cl(c.d, -3, 8) * 7 + Math.min(Math.abs(c.d), 6) * 4 + Math.min(c.vol / 150, 40) + Math.min(c.tx / 12, 20) + cl(c.ch, -40, 60) * .25; return c }).filter(Boolean);
     const used = new Set(), pick = (F, n) => { const o = [], want = c => c.heat - Math.abs(c.p - 56) * .8; for (const c of L.filter(F).sort((a, b) => want(b) - want(a))) { const t = tick6(c.sym); if (used.has(t) || used.has(c.key)) continue; used.add(t); used.add(c.key); o.push(c); if (o.length === n) break } return o };
     const busy = c => c.moving, some = c => c.moving || Math.abs(c.d) >= .02 || c.tx >= 6, six = [], tidy = l => l.map(c => ({ mint: c.mint, key: c.key, n: tick6(c.sym), p: c.p, sol: c.sol, mc: c.mc, fresh: c.age <= 15 }));
